@@ -1,0 +1,17 @@
+apiVersion: v2
+name: shorguard
+description: Observe which Kubernetes workloads actually negotiate post-quantum key exchange.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/shorguard/shorguard
+sources:
+  - https://github.com/shorguard/shorguard
+keywords:
+  - post-quantum
+  - pqc
+  - tls
+  - ml-kem
+  - cnsa2
+  - security
+license: Apache-2.0

@@ -1,0 +1,255 @@
+# shorguard
+
+**Know which of your Kubernetes workloads are actually quantum-safe. Not which ones you hope are.**
+
+shorguard passively observes real TLS handshakes between pods, classifies every connection's key exchange by quantum readiness, and shows you a live map of your cluster, with first-class attention to AI workloads.
+
+It never implements cryptography, never decrypts traffic, and never touches private keys. It watches, inventories and scores.
+
+> **Status: v0.1 pre-alpha.** The node agent and `sgctl map` work. Inventory (CBOM), policy CRDs and enforcement are on the [roadmap](#roadmap). Contributors welcome.
+
+---
+
+## Why now
+
+On December 2, 2026, the NSA advised National Security System owners, operators, and vendors to **immediately accelerate the transition to post-quantum cryptography**, warning that adversaries are already collecting encrypted data to decrypt later.
+
+The advisory lays out a three-step process:
+
+1. **Inventory** cryptographic dependencies
+2. **Assess** risk
+3. **Triage** and implement
+
+It also calls for tracking and reporting quantum-vulnerable systems and verifying vendor PQC readiness.
+
+Kubernetes has no native way to do any of this. shorguard automates steps 1 and 2 for containerized infrastructure, and gives you the evidence for step 3.
+
+## The problem
+
+Many clusters are already "kind of" post-quantum, mostly by accident:
+
+- Kubernetes components built with Go 1.24+ negotiate the hybrid `X25519MLKEM768` key exchange by default.
+- Service meshes like Istio can be switched into a PQC compliance mode.
+
+But nobody can answer these questions today:
+
+- **Which pod-to-pod connections actually negotiated a PQ key exchange?** Mixed Go/OpenSSL versions silently fall back to classical crypto with no warning.
+- **Is the client or the server the reason it isn't PQ?** Fixing the wrong side wastes a sprint.
+- **Which connections are PQ vs. CNSA 2.0 grade?** "Quantum-safe by default" usually means ML-KEM-768. CNSA 2.0 specifies ML-KEM-1024.
+- **Is any internal traffic still plaintext?**
+- **Are my AI workloads covered?** Prompts, RAG retrievals, fine-tuning data, model weights, and agent-to-tool (MCP) traffic are long-lived, high-value targets for harvest-now-decrypt-later.
+
+Existing CBOM tools scan source code. Source code is not what's running. shorguard observes the live cluster.
+
+## How it works
+
+A DaemonSet agent on every node opens an `AF_PACKET` socket in the host network namespace and follows **new** TCP connections just long enough to read the cleartext opening:
+
+- **TLS 1.3:** the negotiated key exchange group is in the ServerHello's `key_share` extension, in cleartext. No decryption needed.
+- **TLS 1.2 and older:** flagged `legacy_tls` (no standard PQ key exchange exists for them).
+- **Plaintext:** HTTP/1.x, h2c, and Postgres without SSL are flagged `PLAINTEXT`. Postgres `SSLRequest` followed by TLS is handled correctly (pgvector users, this one's for you).
+
+Connections are then resolved to Kubernetes workloads (Deployment, StatefulSet, DaemonSet, static control-plane pods) and aggregated per workload pair. Each connection is counted exactly once cluster-wide: the agent on the server's node records it, after Service DNAT, so Services resolve to real backends.
+
+### Readiness tiers
+
+| Tier | Meaning | Example key exchange groups |
+|---|---|---|
+| `PLAINTEXT` | No TLS at all | n/a |
+| `CLASSICAL` | Quantum-vulnerable | `x25519`, `secp256r1`, `secp384r1`, any TLS 1.2 |
+| `PQ` | Quantum-resistant key exchange, below CNSA 2.0 level | `X25519MLKEM768`, `SecP256r1MLKEM768`, `MLKEM768` |
+| `CNSA2` | ML-KEM-1024, the CNSA 2.0 key establishment level | `MLKEM1024`, `SecP384r1MLKEM1024` |
+| `UNKNOWN` | Not TLS and not a recognised plaintext protocol | n/a |
+
+Whether a *hybrid* containing ML-KEM-1024 satisfies a given CNSA 2.0 program is a policy decision; shorguard reports it as `CNSA2` and labels it clearly.
+
+### Findings
+
+| Finding | Meaning |
+|---|---|
+| `server_declined_pq` | The client offered a PQ group, the server picked a classical one. **Fix the server.** |
+| `client_no_pq` | The client never offered a PQ group. **Fix the client.** |
+| `legacy_tls` | TLS 1.2 or older |
+| `mixed_tiers` | The same workload pair negotiated different tiers over time (version skew, partial rollout, downgrade) |
+| `deprecated_group` | Pre-standard PQ draft group such as `X25519Kyber768Draft00` |
+| `hello_retry` | Server forced a HelloRetryRequest (extra round trip) |
+| `plaintext` | No TLS |
+
+## Try it in 5 minutes (kind)
+
+Requires docker, kind, kubectl, helm and Go 1.24+.
+
+```bash
+git clone https://github.com/shorguard/shorguard && cd shorguard
+make demo
+```
+
+This creates a 3-node kind cluster, installs the agent with Helm, deploys a deliberately mixed set of workloads (payments, RAG, LLM serving, an MCP tool server, and an ML-KEM-1024 model registry), waits 30 seconds and prints the map. Expected shape of the output (control-plane rows omitted, counts will vary):
+
+```
+SOURCE                     DEST                        PORT  TIER       GROUP           COUNT  NOTES
+ml-serving/inference-gw    ml-serving/llm-server       8080  PLAINTEXT  http            10     plaintext
+agents/support-agent       agents/mcp-tools            8443  CLASSICAL  secp256r1       6      hello_retry,server_declined_pq
+ml-serving/rag-api         ml-serving/vector-db        6333  CLASSICAL  x25519          8      server_declined_pq
+payments/checkout          payments/ledger-legacy      8443  CLASSICAL  x25519          5      server_declined_pq
+payments/checkout          payments/ledger             8443  PQ         X25519MLKEM768  5
+ml-training/trainer        ml-training/model-registry  8443  CNSA2      MLKEM1024       6
+
+40 connections from 3 agent(s) | PLAINTEXT 25% | CLASSICAL 48% | PQ 13% | CNSA2 15%
+```
+
+Then:
+
+```bash
+go run ./cmd/sgctl map -n payments          # one namespace
+go run ./cmd/sgctl handshakes -limit 10     # individual handshakes, offered vs selected groups
+go run ./cmd/sgctl map -min-tier PQ         # exits 2 if anything is below PQ (CI gate)
+make demo-down
+```
+
+## Install on a real cluster
+
+Until images are published, build and push the agent image yourself:
+
+```bash
+docker build --target agent -t <registry>/shorguard-agent:0.1.0 .
+docker push <registry>/shorguard-agent:0.1.0
+
+helm install shorguard deploy/helm/shorguard -n shorguard --create-namespace \
+  --set image.repository=<registry>/shorguard-agent --set image.tag=0.1.0
+
+go build -o sgctl ./cmd/sgctl
+./sgctl map
+```
+
+`sgctl` uses your kubectl context and reads agents through the API server's pod proxy. Bind the `shorguard-reader` Role (created by the chart) to anyone who should run it.
+
+The agent also serves `/metrics` (Prometheus), `/v1/connections` and `/v1/handshakes` on port 9477, and can log every handshake as JSON (`agent.logHandshakes=true`) for SIEM ingestion.
+
+### Run without Kubernetes
+
+The agent works on any Linux host, which is handy for development:
+
+```bash
+make build
+sudo ./bin/shorguard-agent -no-k8s -listen 127.0.0.1:9477
+./bin/sgctl map -agent-url http://127.0.0.1:9477
+```
+
+## Design principles
+
+1. **Never roll our own crypto.** shorguard observes and reports. Remediation uses the platform's own libraries.
+2. **Payload-blind.** Only the cleartext handshake is parsed. No application data is captured or stored.
+3. **Zero-touch install.** No sidecars, no app changes, no private keys, read-only RBAC.
+4. **Zero third-party dependencies in the agent.** It runs privileged on every node, so its supply chain is the Go standard library and nothing else.
+5. **Speak compliance.** Output maps to NSA's Inventory, Assess, Triage steps.
+6. **Standards out.** Prometheus today; CycloneDX CBOM, OpenTelemetry and SARIF next.
+
+## Architecture
+
+```
+              sgctl  ──(kubectl / API server pod proxy)──┐
+                                                         ▼
+┌────────────────────┐   ┌────────────────────┐   ┌────────────────────┐
+│ node agent         │   │ node agent         │   │ node agent         │
+│  AF_PACKET capture │   │  AF_PACKET capture │   │  AF_PACKET capture │
+│  TCP reassembly    │   │  TCP reassembly    │   │  TCP reassembly    │
+│  TLS hello parser  │   │  TLS hello parser  │   │  TLS hello parser  │
+│  pod resolver      │   │  pod resolver      │   │  pod resolver      │
+│  :9477 API/metrics │   │  :9477 API/metrics │   │  :9477 API/metrics │
+└────────────────────┘   └────────────────────┘   └────────────────────┘
+```
+
+| Path | What it is |
+|---|---|
+| `internal/tlsparse` | ClientHello / ServerHello / HelloRetryRequest parser (fuzzed) |
+| `internal/tier` | TLS group registry and tier classification |
+| `internal/capture` | AF_PACKET source, TCP reassembly, protocol detection |
+| `internal/k8s` | Minimal read-only API client and IP-to-workload resolver |
+| `internal/store` | Dedupe, aggregation, HTTP API, Prometheus metrics |
+| `cmd/shorguard-agent` | The DaemonSet binary |
+| `cmd/sgctl` | The CLI |
+| `deploy/helm/shorguard` | Helm chart |
+| `demo/` | kind demo and the `tlsdemo` traffic generator |
+
+## AI workloads
+
+AI infrastructure is where harvest-now-decrypt-later hurts most: training data, embeddings, prompts and model weights stay valuable for years, and agent-to-tool (MCP) traffic is the newest and least hardened path. The demo models these paths explicitly, and AI-specific detection and policy packs are on the roadmap.
+
+## Roadmap
+
+### v0.1: "The Map"
+
+- [x] Node agent: AF_PACKET capture, TCP reassembly, TLS 1.3 ServerHello / HRR parsing
+- [x] Plaintext detection (HTTP/1.x, h2c, Postgres) and Postgres SSLRequest handling
+- [x] Pod/workload attribution, exactly-once counting across nodes
+- [x] Tier classification and findings
+- [x] `sgctl map` / `sgctl handshakes`, `-min-tier` CI gate
+- [x] Prometheus metrics
+- [x] Helm chart and kind demo
+- [ ] Published images (ghcr.io) and Helm repo
+- [ ] End-to-end test in CI (kind)
+- [ ] Launch write-up tied to the NSA advisory
+
+### v0.2: "The Inventory"
+
+- [ ] Credential scanner (Secrets, cert-manager, SPIFFE SVIDs): signature algorithms, ML-DSA readiness
+- [ ] CycloneDX 1.6 CBOM export
+- [ ] OpenTelemetry export, starter Grafana dashboard
+- [ ] Watch-based resolver (replace polling), IPv6 extension headers
+- [ ] Serve the agent API over TLS with hybrid PQ key exchange (eat our own dog food)
+
+### v0.3: "The Policy"
+
+- [ ] Operator with `CryptoPolicy` / `CryptoReport` CRDs (`pq.shorguard.dev/v1alpha1`, scaffold: `hack/scaffold-operator.sh`)
+- [ ] Policy packs: `cnsa2`, `nist-transition`, `ai-workloads`
+- [ ] Admission webhook (opt-in deny mode), SARIF output
+
+### Later
+
+- [ ] eBPF capture path for high-throughput nodes
+- [ ] QUIC / HTTP/3
+- [ ] Image-level analysis (which crypto libraries and versions ship in each image)
+- [ ] Remediation hints per runtime
+- [ ] CNCF Sandbox application
+
+## Example policy (v0.3 preview)
+
+```yaml
+apiVersion: pq.shorguard.dev/v1alpha1
+kind: CryptoPolicy
+metadata:
+  name: cnsa2-ai-workloads
+spec:
+  selector:
+    matchLabels:
+      ai.workload: inference
+  keyExchange:
+    minimumTier: CNSA2
+  action: alert   # alert | deny (admission) | report
+```
+
+## Known limitations (v0.1)
+
+- Only connections opened **after** the agent starts are observed.
+- TLS on non-TCP transports (QUIC) and TLS inside STARTTLS-style protocols other than Postgres are reported as `UNKNOWN`.
+- IPv6 packets with extension headers are skipped.
+- The resolver polls the API server every 15s; very short-lived pods may show as `external`.
+- Packet capture is userspace; very high-throughput nodes will want the planned eBPF path.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Security issues: see [SECURITY.md](SECURITY.md).
+
+## License
+
+Apache-2.0
+
+## References
+
+- NSA, "NSA Advises Immediate Transition to Post-Quantum Cryptography to Protect Nation" (Dec 2, 2026)
+- NSA, Commercial National Security Algorithm Suite 2.0 (CNSA 2.0)
+- NIST FIPS 203 (ML-KEM), FIPS 204 (ML-DSA), FIPS 205 (SLH-DSA)
+- IETF draft-ietf-tls-mlkem and draft-ietf-tls-ecdhe-mlkem
+- Kubernetes blog, "Post-Quantum Cryptography in Kubernetes" (July 2025)
+- CycloneDX CBOM specification

@@ -1,0 +1,249 @@
+# A deliberately mixed set of workloads, so the first `sgctl map` shows every tier.
+#
+#   payments/checkout     -> payments/ledger         PQ        (Go default: X25519MLKEM768)
+#   payments/checkout     -> payments/ledger-legacy  CLASSICAL (half-finished rollout behind the same Service)
+#   ml-serving/rag-api    -> ml-serving/vector-db    CLASSICAL (server only allows X25519: server_declined_pq)
+#   ml-serving/inference-gw -> ml-serving/llm-server PLAINTEXT (plain HTTP)
+#   agents/support-agent  -> agents/mcp-tools        CLASSICAL (MCP tool server pinned to P-256)
+#   ml-training/trainer   -> ml-training/model-registry CNSA2  (OpenSSL 3.5, ML-KEM-1024)
+#
+# The tlsdemo image is built locally by demo/run.sh (shorguard-tlsdemo:dev).
+apiVersion: v1
+kind: Namespace
+metadata: {name: payments}
+---
+apiVersion: v1
+kind: Namespace
+metadata: {name: ml-serving}
+---
+apiVersion: v1
+kind: Namespace
+metadata: {name: agents}
+---
+apiVersion: v1
+kind: Namespace
+metadata: {name: ml-training}
+---
+# ---------------- payments ----------------
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: ledger, namespace: payments}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: ledger, track: current}}
+  template:
+    metadata: {labels: {app: ledger, track: current}}
+    spec:
+      containers:
+        - name: server
+          image: shorguard-tlsdemo:dev
+          imagePullPolicy: Never
+          args: ["-mode=server", "-listen=:8443"]
+          ports: [{containerPort: 8443}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: ledger-legacy, namespace: payments}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: ledger, track: legacy}}
+  template:
+    metadata: {labels: {app: ledger, track: legacy}}
+    spec:
+      containers:
+        - name: server
+          image: shorguard-tlsdemo:dev
+          imagePullPolicy: Never
+          args: ["-mode=server", "-listen=:8443", "-groups=X25519,P256"]
+          ports: [{containerPort: 8443}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: ledger, namespace: payments}
+spec:
+  selector: {app: ledger}   # matches both ledger and ledger-legacy
+  ports: [{port: 8443, targetPort: 8443}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: checkout, namespace: payments}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: checkout}}
+  template:
+    metadata: {labels: {app: checkout}}
+    spec:
+      containers:
+        - name: client
+          image: shorguard-tlsdemo:dev
+          imagePullPolicy: Never
+          args: ["-mode=client", "-target=ledger:8443", "-interval=3s"]
+---
+# ---------------- ml-serving ----------------
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: vector-db, namespace: ml-serving}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: vector-db}}
+  template:
+    metadata: {labels: {app: vector-db, ai.workload: retrieval}}
+    spec:
+      containers:
+        - name: server
+          image: shorguard-tlsdemo:dev
+          imagePullPolicy: Never
+          args: ["-mode=server", "-listen=:6333", "-groups=X25519"]
+          ports: [{containerPort: 6333}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: vector-db, namespace: ml-serving}
+spec:
+  selector: {app: vector-db}
+  ports: [{port: 6333, targetPort: 6333}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: rag-api, namespace: ml-serving}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: rag-api}}
+  template:
+    metadata: {labels: {app: rag-api, ai.workload: inference}}
+    spec:
+      containers:
+        - name: client
+          image: shorguard-tlsdemo:dev
+          imagePullPolicy: Never
+          args: ["-mode=client", "-target=vector-db:6333", "-interval=4s"]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: llm-server, namespace: ml-serving}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: llm-server}}
+  template:
+    metadata: {labels: {app: llm-server, ai.workload: inference}}
+    spec:
+      containers:
+        - name: server
+          image: shorguard-tlsdemo:dev
+          imagePullPolicy: Never
+          args: ["-mode=server", "-listen=:8080", "-plaintext"]
+          ports: [{containerPort: 8080}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: llm-server, namespace: ml-serving}
+spec:
+  selector: {app: llm-server}
+  ports: [{port: 8080, targetPort: 8080}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: inference-gw, namespace: ml-serving}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: inference-gw}}
+  template:
+    metadata: {labels: {app: inference-gw, ai.workload: inference}}
+    spec:
+      containers:
+        - name: client
+          image: shorguard-tlsdemo:dev
+          imagePullPolicy: Never
+          args: ["-mode=client", "-target=llm-server:8080", "-plaintext", "-interval=3s"]
+---
+# ---------------- agents (MCP) ----------------
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: mcp-tools, namespace: agents}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: mcp-tools}}
+  template:
+    metadata: {labels: {app: mcp-tools, ai.workload: mcp}}
+    spec:
+      containers:
+        - name: server
+          image: shorguard-tlsdemo:dev
+          imagePullPolicy: Never
+          args: ["-mode=server", "-listen=:8443", "-groups=P256"]
+          ports: [{containerPort: 8443}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: mcp-tools, namespace: agents}
+spec:
+  selector: {app: mcp-tools}
+  ports: [{port: 8443, targetPort: 8443}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: support-agent, namespace: agents}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: support-agent}}
+  template:
+    metadata: {labels: {app: support-agent, ai.workload: agent}}
+    spec:
+      containers:
+        - name: client
+          image: shorguard-tlsdemo:dev
+          imagePullPolicy: Never
+          args: ["-mode=client", "-target=mcp-tools:8443", "-interval=5s"]
+---
+# ---------------- ml-training (CNSA 2.0) ----------------
+# Go 1.24 cannot negotiate ML-KEM-1024, so this pair uses the OpenSSL 3.5 CLI.
+# It installs openssl from the Alpine package repos at startup (needs egress).
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: model-registry, namespace: ml-training}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: model-registry}}
+  template:
+    metadata: {labels: {app: model-registry, ai.workload: training}}
+    spec:
+      containers:
+        - name: server
+          image: alpine:3.22
+          command: ["sh", "-c"]
+          args:
+            - |
+              apk add --no-cache openssl >/dev/null && openssl version &&
+              openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -nodes \
+                -keyout /tmp/key.pem -out /tmp/cert.pem -subj /CN=model-registry -days 7 2>/dev/null &&
+              exec openssl s_server -accept 8443 -cert /tmp/cert.pem -key /tmp/key.pem \
+                -tls1_3 -groups MLKEM1024 -www -quiet
+          ports: [{containerPort: 8443}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: model-registry, namespace: ml-training}
+spec:
+  selector: {app: model-registry}
+  ports: [{port: 8443, targetPort: 8443}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: trainer, namespace: ml-training}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: trainer}}
+  template:
+    metadata: {labels: {app: trainer, ai.workload: training}}
+    spec:
+      containers:
+        - name: client
+          image: alpine:3.22
+          command: ["sh", "-c"]
+          args:
+            - |
+              apk add --no-cache openssl >/dev/null && openssl version &&
+              while true; do
+                openssl s_client -connect model-registry:8443 -tls1_3 -groups MLKEM1024 -brief </dev/null 2>&1 | grep -iE "protocol|group" ;
+                sleep 5;
+              done
