@@ -1,0 +1,13 @@
+# Build output
+bin/
+dist/
+
+# Go
+*.test
+*.out
+coverage.*
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
