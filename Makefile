@@ -1,7 +1,7 @@
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X github.com/shorguard/shorguard/internal/version.Version=$(VERSION)
 
-.PHONY: all build test lint fuzz docker helm-lint demo demo-down clean
+.PHONY: all build test lint fuzz docker helm-lint demo demo-down e2e clean
 
 all: lint test build
 
@@ -28,6 +28,9 @@ helm-lint:
 
 demo:
 	./demo/run.sh
+
+e2e:
+	./hack/e2e.sh
 
 demo-down:
 	kind delete cluster --name shorguard-demo
