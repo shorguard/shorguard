@@ -1,0 +1,33 @@
+image:
+  repository: ghcr.io/shorguard/shorguard-agent
+  # Defaults to the chart appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+agent:
+  # Port for the agent HTTP API (/v1/connections, /v1/handshakes, /metrics).
+  # The agent uses the host network, so this port is opened on every node.
+  port: 9477
+  # How often to refresh pod/service/node lookups.
+  refresh: 15s
+  # Log every recorded handshake to stdout as JSON (handy for SIEM ingestion).
+  logHandshakes: false
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    memory: 256Mi
+
+# Run on every node, including control-plane nodes, so control-plane
+# traffic (kube-apiserver, etcd, kubelet) is covered too.
+tolerations:
+  - operator: Exists
+
+nodeSelector: {}
+priorityClassName: ""
+
+podAnnotations:
+  prometheus.io/scrape: "true"
+  prometheus.io/path: /metrics

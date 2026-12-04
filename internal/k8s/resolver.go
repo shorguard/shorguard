@@ -1,0 +1,258 @@
+package k8s
+
+import (
+	"context"
+	"log/slog"
+	"net/netip"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/shorguard/shorguard/internal/model"
+)
+
+// Endpoint kinds.
+const (
+	KindPod        = "pod"
+	KindNode       = "node"
+	KindService    = "service"
+	KindExternal   = "external"
+	KindUnresolved = "unresolved"
+)
+
+// wellKnownPorts names control-plane components that usually run as
+// host-network static pods without declared container ports.
+var wellKnownPorts = map[uint16]string{
+	6443:  "kube-apiserver",
+	2379:  "etcd",
+	2380:  "etcd",
+	10250: "kubelet",
+	10257: "kube-controller-manager",
+	10259: "kube-scheduler",
+}
+
+type podInfo struct {
+	namespace, name, workload, node string
+	ports                           map[uint16]bool
+}
+
+// Snapshot is an indexed view of the cluster used for IP lookups.
+type Snapshot struct {
+	pods        map[netip.Addr]*podInfo
+	hostNetPods map[string][]*podInfo // node name -> host-network pods
+	services    map[netip.Addr][2]string
+	nodes       map[netip.Addr]string
+	updated     time.Time
+}
+
+// Resolver maps IPs to Kubernetes identities using periodic list calls.
+// (v0.1 polls; informers/watches are a planned improvement.)
+type Resolver struct {
+	client   *Client
+	nodeName string
+	interval time.Duration
+
+	mu   sync.RWMutex
+	snap *Snapshot
+}
+
+// NewResolver creates a Resolver for the agent running on nodeName.
+func NewResolver(c *Client, nodeName string, interval time.Duration) *Resolver {
+	return &Resolver{client: c, nodeName: nodeName, interval: interval, snap: &Snapshot{}}
+}
+
+// Run refreshes the snapshot until ctx is done.
+func (r *Resolver) Run(ctx context.Context) {
+	t := time.NewTicker(r.interval)
+	defer t.Stop()
+	for {
+		if err := r.Refresh(ctx); err != nil {
+			slog.Warn("resolver refresh failed", "err", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// Refresh reloads pods, services and nodes.
+func (r *Resolver) Refresh(ctx context.Context) error {
+	var pods PodList
+	var svcs ServiceList
+	var nodes NodeList
+	if err := r.client.Get(ctx, "/api/v1/pods?fieldSelector=status.phase%3DRunning", &pods); err != nil {
+		return err
+	}
+	if err := r.client.Get(ctx, "/api/v1/services", &svcs); err != nil {
+		return err
+	}
+	if err := r.client.Get(ctx, "/api/v1/nodes", &nodes); err != nil {
+		return err
+	}
+	s := BuildSnapshot(pods, svcs, nodes)
+	r.mu.Lock()
+	r.snap = s
+	r.mu.Unlock()
+	return nil
+}
+
+// Ready reports whether at least one refresh has succeeded.
+func (r *Resolver) Ready() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return !r.snap.updated.IsZero()
+}
+
+// BuildSnapshot indexes API objects for lookup.
+func BuildSnapshot(pods PodList, svcs ServiceList, nodes NodeList) *Snapshot {
+	s := &Snapshot{
+		pods:        map[netip.Addr]*podInfo{},
+		hostNetPods: map[string][]*podInfo{},
+		services:    map[netip.Addr][2]string{},
+		nodes:       map[netip.Addr]string{},
+		updated:     time.Now(),
+	}
+	for i := range pods.Items {
+		p := &pods.Items[i]
+		pi := &podInfo{
+			namespace: p.Metadata.Namespace,
+			name:      p.Metadata.Name,
+			workload:  WorkloadName(p),
+			node:      p.Spec.NodeName,
+			ports:     map[uint16]bool{},
+		}
+		for _, c := range p.Spec.Containers {
+			for _, port := range c.Ports {
+				pi.ports[uint16(port.ContainerPort)] = true
+			}
+		}
+		if p.Spec.HostNetwork {
+			s.hostNetPods[pi.node] = append(s.hostNetPods[pi.node], pi)
+			continue
+		}
+		for _, ip := range p.Status.PodIPs {
+			if a, err := netip.ParseAddr(ip.IP); err == nil {
+				s.pods[a.Unmap()] = pi
+			}
+		}
+	}
+	for _, svc := range svcs.Items {
+		for _, ip := range svc.Spec.ClusterIPs {
+			if a, err := netip.ParseAddr(ip); err == nil {
+				s.services[a.Unmap()] = [2]string{svc.Metadata.Namespace, svc.Metadata.Name}
+			}
+		}
+	}
+	for _, n := range nodes.Items {
+		for _, addr := range n.Status.Addresses {
+			if addr.Type != "InternalIP" && addr.Type != "ExternalIP" {
+				continue
+			}
+			if a, err := netip.ParseAddr(addr.Address); err == nil {
+				s.nodes[a.Unmap()] = n.Metadata.Name
+			}
+		}
+	}
+	return s
+}
+
+// WorkloadName returns the owning controller's name where it can be inferred
+// without extra API calls (Deployment via ReplicaSet + pod-template-hash).
+func WorkloadName(p *Pod) string {
+	for _, o := range p.Metadata.OwnerReferences {
+		switch o.Kind {
+		case "ReplicaSet":
+			if h := p.Metadata.Labels["pod-template-hash"]; h != "" {
+				return strings.TrimSuffix(o.Name, "-"+h)
+			}
+			return o.Name
+		case "Node": // static/mirror pod: kube-apiserver-<node>
+			return strings.TrimSuffix(p.Metadata.Name, "-"+p.Spec.NodeName)
+		default:
+			return o.Name
+		}
+	}
+	return p.Metadata.Name
+}
+
+// Resolve fills in the Kubernetes identity of ep in place.
+func (r *Resolver) Resolve(ep *model.Endpoint) {
+	r.mu.RLock()
+	s := r.snap
+	r.mu.RUnlock()
+	resolve(s, ep)
+}
+
+func resolve(s *Snapshot, ep *model.Endpoint) {
+	a, err := netip.ParseAddr(ep.IP)
+	if err != nil {
+		ep.Kind, ep.Workload = KindUnresolved, ep.IP
+		return
+	}
+	a = a.Unmap()
+	if p, ok := s.pods[a]; ok {
+		setPod(ep, p)
+		return
+	}
+	if node, ok := s.nodes[a]; ok {
+		// Host-network pod on that node listening on this port?
+		for _, p := range s.hostNetPods[node] {
+			if p.ports[ep.Port] {
+				setPod(ep, p)
+				return
+			}
+		}
+		if comp, ok := wellKnownPorts[ep.Port]; ok {
+			for _, p := range s.hostNetPods[node] {
+				if p.workload == comp {
+					setPod(ep, p)
+					return
+				}
+			}
+			ep.Kind, ep.Node, ep.Workload = KindNode, node, comp
+			return
+		}
+		ep.Kind, ep.Node, ep.Workload = KindNode, node, "node/"+node
+		return
+	}
+	if svc, ok := s.services[a]; ok {
+		ep.Kind, ep.Namespace, ep.Workload = KindService, svc[0], "svc/"+svc[1]
+		return
+	}
+	if s.updated.IsZero() {
+		ep.Kind, ep.Workload = KindUnresolved, ep.IP
+		return
+	}
+	ep.Kind, ep.Workload = KindExternal, ep.IP
+}
+
+func setPod(ep *model.Endpoint, p *podInfo) {
+	ep.Kind = KindPod
+	ep.Namespace = p.namespace
+	ep.Pod = p.name
+	ep.Workload = p.workload
+	ep.Node = p.node
+}
+
+// ShouldRecord decides which agent records a handshake so that every
+// connection is counted exactly once cluster-wide:
+//   - the agent on the server's node records it (server-side capture sees the
+//     post-DNAT pod IP, so Services resolve to real backends);
+//   - for traffic leaving the cluster, the client's node records it.
+//
+// Observations whose server is a Service ClusterIP are dropped: the backend's
+// node sees the same handshake with the real pod IP.
+func (r *Resolver) ShouldRecord(h *model.Handshake) bool {
+	local := func(ep model.Endpoint) bool {
+		return (ep.Kind == KindPod || ep.Kind == KindNode) && ep.Node == r.nodeName
+	}
+	switch {
+	case local(h.Server):
+		return true
+	case h.Server.Kind == KindExternal && local(h.Client):
+		return true
+	}
+	return false
+}

@@ -1,0 +1,51 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "shorguard.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "shorguard.labels" . | nindent 4 }}
+---
+# Read-only: the agent only resolves IPs to pods, services and nodes.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "shorguard.fullname" . }}
+  labels:
+    {{- include "shorguard.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "services", "nodes"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "shorguard.fullname" . }}
+  labels:
+    {{- include "shorguard.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "shorguard.fullname" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "shorguard.fullname" . }}
+    namespace: {{ .Release.Namespace }}
+---
+# Bind this Role to people or CI identities that should be able to run
+# `sgctl map` (it reads agents through the API server's pod proxy).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: shorguard-reader
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "shorguard.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods/proxy"]
+    verbs: ["get"]

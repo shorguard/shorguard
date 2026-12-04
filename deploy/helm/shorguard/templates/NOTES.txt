@@ -1,0 +1,10 @@
+shorguard agents are starting on every node.
+
+Give them a minute to observe new connections, then run:
+
+  sgctl map -agent-namespace {{ .Release.Namespace }}
+
+Only connections opened after the agents start are observed.
+
+To let other users or CI run sgctl, bind them to the "shorguard-reader" Role
+in namespace {{ .Release.Namespace }}.
