@@ -21,7 +21,7 @@ const svcJSON = `{"items":[{"metadata":{"name":"kubernetes","namespace":"default
 
 const nodesJSON = `{"items":[
  {"metadata":{"name":"cp"},"status":{"addresses":[{"type":"InternalIP","address":"172.18.0.2"},{"type":"Hostname","address":"cp"}]}},
- {"metadata":{"name":"worker-1"},"status":{"addresses":[{"type":"InternalIP","address":"172.18.0.3"}]}}
+ {"metadata":{"name":"worker-1"},"spec":{"podCIDRs":["10.244.1.0/24","fd00:10:244:1::/64"]},"status":{"addresses":[{"type":"InternalIP","address":"172.18.0.3"}]}}
 ]}`
 
 func snap(t *testing.T) *Snapshot {
@@ -54,6 +54,10 @@ func TestResolve(t *testing.T) {
 		{"172.18.0.3", 22, KindNode, "node/worker-1"},
 		{"10.96.0.1", 443, KindService, "svc/kubernetes"},
 		{"93.184.216.34", 443, KindExternal, "93.184.216.34"},
+		// CNI gateway on worker-1: where kubelet probes come from.
+		{"10.244.1.1", 41234, KindNode, "node/worker-1"},
+		{"fd00:10:244:1::1", 41234, KindNode, "node/worker-1"},
+		{"10.244.1.2", 41234, KindExternal, "10.244.1.2"},
 	}
 	for _, c := range cases {
 		ep := model.Endpoint{IP: c.ip, Port: c.port}

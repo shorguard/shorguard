@@ -96,6 +96,40 @@ while :; do
 done
 
 echo
+echo "==> asserting kubelet probe traffic is hidden by default and shown with -all"
+# llm-server has an HTTP readinessProbe, so the kubelet on its node connects
+# to it every 5s from the node's address (or its CNI gateway).
+probe_edges='[ .[] | select(.source.kind == "node"
+                       and (.dest.namespace + "/" + .dest.workload) == "ml-serving/llm-server") ]'
+while :; do
+  all_json=$("$SGCTL" map -all -o json 2>/dev/null || echo '[]')
+  if [[ "$(jq "$probe_edges | length" <<<"$all_json")" -gt 0 ]]; then
+    echo "  ok       -all shows $(jq -r "$probe_edges | first | .source.workload + \" -> ml-serving/llm-server \" + .worstTier" <<<"$all_json")"
+    break
+  fi
+  if (( SECONDS >= deadline )); then
+    echo "FAIL: no node -> ml-serving/llm-server probe edge in sgctl map -all within ${TIMEOUT}s" >&2
+    jq -c '.[] | select(.dest.workload == "llm-server") | {source, dest, port, worstTier}' <<<"$all_json" >&2 || true
+    dump_debug
+    exit 1
+  fi
+  sleep 5
+done
+json=$("$SGCTL" map -o json)
+# By default the only thing talking to llm-server is inference-gw: a probe
+# edge, or one misresolved as external, must not show up.
+others=$(jq -c '[ .[] | select((.dest.namespace + "/" + .dest.workload) == "ml-serving/llm-server"
+                              and (.source.namespace + "/" + .source.workload) != "ml-serving/inference-gw")
+                      | {source, port, worstTier} ]' <<<"$json")
+if [[ "$others" != "[]" ]]; then
+  echo "FAIL: default sgctl map shows unexpected edges to llm-server: $others" >&2
+  dump_debug
+  exit 1
+fi
+echo "  ok       default map hides it"
+"$SGCTL" map | tail -n 3 | sed 's/^/  /'
+
+echo
 echo "==> asserting -min-tier PQ exits 2"
 set +e
 "$SGCTL" map -min-tier PQ >/dev/null
@@ -103,6 +137,22 @@ rc=$?
 set -e
 if [[ $rc -ne 2 ]]; then
   echo "FAIL: sgctl map -min-tier PQ exited $rc, want 2" >&2
+  exit 1
+fi
+echo "  ok"
+
+echo
+echo "==> asserting -min-tier gates only the shown rows"
+# ml-training has a single CNSA2 edge, so the filtered view passes CNSA2,
+"$SGCTL" map -n ml-training -min-tier CNSA2 >/dev/null || {
+  echo "FAIL: sgctl map -n ml-training -min-tier CNSA2 exited $?, want 0" >&2; exit 1; }
+# and JSON output is gated just like the table.
+set +e
+"$SGCTL" map -all -o json -min-tier PQ >/dev/null 2>&1
+rc=$?
+set -e
+if [[ $rc -ne 2 ]]; then
+  echo "FAIL: sgctl map -all -o json -min-tier PQ exited $rc, want 2" >&2
   exit 1
 fi
 echo "  ok"
