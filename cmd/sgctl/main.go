@@ -40,9 +40,13 @@ Common flags:
 
 map flags:
   -n NS                  only show connections whose source or destination is in NS
-  -all                   include UNKNOWN (non-TLS, unrecognised) connections
-  -min-tier TIER         exit with status 2 if any connection is below TIER
-                         (PLAINTEXT, CLASSICAL, PQ, CNSA2); useful in CI
+  -all                   also show node-local traffic (kubelet probes and other
+                         connections from a node or hostNetwork pod to a
+                         workload pod) and UNKNOWN (non-TLS, unrecognised)
+                         connections; both are hidden by default
+  -min-tier TIER         exit with status 2 if any shown connection is below
+                         TIER (PLAINTEXT, CLASSICAL, PQ, CNSA2); hidden rows
+                         are not gated unless -all is set; useful in CI
 
 handshakes flags:
   -limit N               handshakes per agent (default 50)
@@ -198,9 +202,18 @@ func cmdMap(args []string) error {
 	var src source
 	src.register(fs)
 	ns := fs.String("n", "", "namespace filter")
-	all := fs.Bool("all", false, "include UNKNOWN connections")
-	minTier := fs.String("min-tier", "", "fail (exit 2) if any connection is below this tier")
+	all := fs.Bool("all", false, "also show node-local (kubelet probe, hostNetwork) and UNKNOWN connections")
+	minTierFlag := fs.String("min-tier", "", "fail (exit 2) if any shown connection is below this tier")
 	fs.Parse(args)
+
+	var minTier tier.Tier
+	if *minTierFlag != "" {
+		t, err := parseTier(*minTierFlag)
+		if err != nil {
+			return err
+		}
+		minTier = t
+	}
 
 	merged := map[edgeKey]*model.Edge{}
 	agents := 0
@@ -224,18 +237,12 @@ func cmdMap(args []string) error {
 		return err
 	}
 
-	var edges []*model.Edge
-	hidden := 0
+	in := make([]*model.Edge, 0, len(merged))
 	for _, e := range merged {
-		if *ns != "" && e.Source.Namespace != *ns && e.Dest.Namespace != *ns {
-			continue
-		}
-		if !*all && e.Worst == tier.Unknown {
-			hidden++
-			continue
-		}
-		edges = append(edges, e)
+		in = append(in, e)
 	}
+	v := selectEdges(in, viewOpts{namespace: *ns, all: *all})
+	edges := v.edges
 	sort.Slice(edges, func(i, j int) bool {
 		a, b := edges[i], edges[j]
 		if a.Worst.Rank() != b.Worst.Rank() {
@@ -244,26 +251,32 @@ func cmdMap(args []string) error {
 		if a.Count != b.Count {
 			return a.Count > b.Count
 		}
-		return peerName(a.Source) < peerName(b.Source)
+		if peerName(a.Source) != peerName(b.Source) {
+			return peerName(a.Source) < peerName(b.Source)
+		}
+		if peerName(a.Dest) != peerName(b.Dest) {
+			return peerName(a.Dest) < peerName(b.Dest)
+		}
+		return a.Port < b.Port
 	})
 
+	// The gate applies to exactly the rows shown, in every output format.
+	// Its message goes to stderr so -o json stays parseable.
 	if src.output == "json" {
+		if edges == nil {
+			edges = []*model.Edge{}
+		}
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
-		return enc.Encode(edges)
-	}
-	printMap(os.Stdout, edges, agents, hidden)
-
-	if *minTier != "" {
-		want := tier.Tier(strings.ToUpper(*minTier))
-		violations := 0
-		for _, e := range edges {
-			if e.Worst.Rank() < want.Rank() {
-				violations++
-			}
+		if err := enc.Encode(edges); err != nil {
+			return err
 		}
-		if violations > 0 {
-			fmt.Printf("\n%d connection(s) below %s\n", violations, want)
+	} else {
+		printMap(os.Stdout, edges, agents, v)
+	}
+	if minTier != "" {
+		if n := belowTier(edges, minTier); n > 0 {
+			fmt.Fprintf(os.Stderr, "\n%d connection(s) below %s\n", n, minTier)
 			return exitError(2)
 		}
 	}
@@ -299,7 +312,7 @@ func notes(e *model.Edge) string {
 	return strings.Join(keys, ",")
 }
 
-func printMap(w io.Writer, edges []*model.Edge, agents, hidden int) {
+func printMap(w io.Writer, edges []*model.Edge, agents int, v view) {
 	rows := [][]string{{"SOURCE", "DEST", "PORT", "TIER", "GROUP", "COUNT", "NOTES"}}
 	totals := map[tier.Tier]int{}
 	total := 0
@@ -327,8 +340,11 @@ func printMap(w io.Writer, edges []*model.Edge, agents, hidden int) {
 		fmt.Fprintf(w, " | %s", strings.Join(parts, " | "))
 	}
 	fmt.Fprintln(w)
-	if hidden > 0 {
-		fmt.Fprintf(w, "%d UNKNOWN (non-TLS, unrecognised) workload pair(s) hidden; use -all to show\n", hidden)
+	if v.hiddenNodeLocal > 0 {
+		fmt.Fprintf(w, "%d node-local (kubelet probe, hostNetwork) workload pair(s) hidden; use -all to show\n", v.hiddenNodeLocal)
+	}
+	if v.hiddenUnknown > 0 {
+		fmt.Fprintf(w, "%d UNKNOWN (non-TLS, unrecognised) workload pair(s) hidden; use -all to show\n", v.hiddenUnknown)
 	}
 }
 

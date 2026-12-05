@@ -154,8 +154,32 @@ func BuildSnapshot(pods PodList, svcs ServiceList, nodes NodeList) *Snapshot {
 				s.nodes[a.Unmap()] = n.Metadata.Name
 			}
 		}
+		// Bridge and ptp CNIs (kindnet, flannel, the reference plugins)
+		// give the host side the first address of the node's pod CIDR, and
+		// host-local IPAM never hands it to a pod. Traffic the node itself
+		// sends to local pods, such as kubelet probes, comes from there.
+		for _, cidr := range n.Spec.PodCIDRs {
+			if gw, ok := podCIDRGateway(cidr); ok {
+				if _, taken := s.nodes[gw]; !taken {
+					s.nodes[gw] = n.Metadata.Name
+				}
+			}
+		}
 	}
 	return s
+}
+
+// podCIDRGateway returns the first host address of cidr.
+func podCIDRGateway(cidr string) (netip.Addr, bool) {
+	p, err := netip.ParsePrefix(cidr)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	gw := p.Masked().Addr().Next()
+	if !gw.IsValid() || !p.Contains(gw) {
+		return netip.Addr{}, false
+	}
+	return gw.Unmap(), true
 }
 
 // WorkloadName returns the owning controller's name where it can be inferred

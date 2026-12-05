@@ -104,8 +104,18 @@ Then:
 go run ./cmd/sgctl map -n payments          # one namespace
 go run ./cmd/sgctl handshakes -limit 10     # individual handshakes, offered vs selected groups
 go run ./cmd/sgctl map -min-tier PQ         # exits 2 if anything is below PQ (CI gate)
+go run ./cmd/sgctl map -all                 # also show kubelet probes and UNKNOWN rows
 make demo-down
 ```
+
+### What `sgctl map` hides by default
+
+Two kinds of rows are left out unless you pass `-all`. The footer says how many were hidden.
+
+- **Node-local traffic.** Connections from a node, or from a `hostNetwork` pod (which shares the node's IP), to a workload pod. That is mostly kubelet liveness, readiness and startup probes, which are often plain HTTP by design and would otherwise drown the map and trip `-min-tier`. The agent recognises the node's InternalIP and ExternalIP, plus the first address of the node's pod CIDR, which bridge and ptp CNIs use as the source of node-to-pod traffic. Node traffic to the control plane (kubelet to kube-apiserver, apiserver to etcd) and node to node traffic stay visible, because that is real cluster TLS.
+- **UNKNOWN rows.** Non-TLS streams the agent could not recognise.
+
+`-min-tier` gates exactly the rows that are shown, in both table and `-o json` output, after `-n` and the filters above. So `sgctl map -min-tier PQ` ignores probe traffic, and `sgctl map -all -min-tier PQ` fails on it. The violation message goes to stderr so JSON output stays parseable, and an invalid tier name is an error (exit 1) rather than a silent pass.
 
 ## Install on a real cluster
 
