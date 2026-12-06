@@ -1,8 +1,11 @@
 package k8s
 
 import (
+	"context"
 	"encoding/json"
+	"net/netip"
 	"testing"
+	"time"
 
 	"github.com/shorguard/shorguard/internal/model"
 )
@@ -57,7 +60,10 @@ func TestResolve(t *testing.T) {
 		// CNI gateway on worker-1: where kubelet probes come from.
 		{"10.244.1.1", 41234, KindNode, "node/worker-1"},
 		{"fd00:10:244:1::1", 41234, KindNode, "node/worker-1"},
-		{"10.244.1.2", 41234, KindExternal, "10.244.1.2"},
+		// In worker-1's pod CIDR but not in the snapshot: a pod that just
+		// started. Still a pod on worker-1, named by its IP.
+		{"10.244.1.2", 8080, KindPod, "10.244.1.2"},
+		{"10.244.9.9", 8080, KindExternal, "10.244.9.9"},
 	}
 	for _, c := range cases {
 		ep := model.Endpoint{IP: c.ip, Port: c.port}
@@ -89,4 +95,60 @@ func TestShouldRecord(t *testing.T) {
 	if r.ShouldRecord(mk("10.244.1.5", 5000, "172.18.0.2", 6443)) {
 		t.Error("apiserver on another node should be recorded there, not here")
 	}
+}
+
+// A kubelet probe to a pod that started after the last refresh: the miss
+// refreshes the snapshot and the pod resolves by name.
+func TestResolveRefreshesOnPodCIDRMiss(t *testing.T) {
+	old := snap(t)
+	old.updated = time.Now().Add(-10 * time.Second)
+
+	fresh := snap(t)
+	fresh.pods[mustAddr(t, "10.244.1.7")] = &podInfo{namespace: "ml-serving", name: "llm-server-abc", workload: "llm-server", node: "worker-1"}
+
+	fetches := 0
+	r := &Resolver{nodeName: "worker-1", snap: old, fetch: func(context.Context) (*Snapshot, error) {
+		fetches++
+		return fresh, nil
+	}}
+
+	ep := model.Endpoint{IP: "10.244.1.7", Port: 8080}
+	r.Resolve(&ep)
+	if ep.Kind != KindPod || ep.Namespace != "ml-serving" || ep.Workload != "llm-server" || ep.Node != "worker-1" {
+		t.Fatalf("got %+v, want ml-serving/llm-server on worker-1", ep)
+	}
+	if fetches != 1 {
+		t.Fatalf("fetches = %d, want 1", fetches)
+	}
+
+	// A second unknown IP right away does not refresh again (rate limit),
+	// and still lands as a pod on the CIDR's node.
+	ep = model.Endpoint{IP: "10.244.1.8", Port: 8080}
+	r.Resolve(&ep)
+	if fetches != 1 {
+		t.Errorf("fetches = %d after a fresh snapshot, want 1", fetches)
+	}
+	if ep.Kind != KindPod || ep.Node != "worker-1" || ep.Workload != "10.244.1.8" || ep.Namespace != "" {
+		t.Errorf("got %+v, want unnamed pod on worker-1", ep)
+	}
+	if !r.ShouldRecord(&model.Handshake{Client: model.Endpoint{Kind: KindNode, Node: "worker-1"}, Server: ep}) {
+		t.Error("unnamed pod on this node should be recorded here")
+	}
+
+	// IPs outside every pod CIDR never trigger a refresh.
+	r.snap.updated = time.Now().Add(-time.Minute)
+	ep = model.Endpoint{IP: "93.184.216.34", Port: 443}
+	r.Resolve(&ep)
+	if fetches != 1 {
+		t.Errorf("external IP triggered a refresh")
+	}
+}
+
+func mustAddr(t *testing.T, s string) netip.Addr {
+	t.Helper()
+	a, err := netip.ParseAddr(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
 }

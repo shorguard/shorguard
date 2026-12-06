@@ -31,6 +31,14 @@ var wellKnownPorts = map[uint16]string{
 	10259: "kube-scheduler",
 }
 
+// missRefreshGap is how old the snapshot must be before a lookup miss inside
+// a pod CIDR triggers an immediate refresh. It bounds the extra API load
+// when an IP stays unknown (a pod that is not Running yet, for example).
+const missRefreshGap = 3 * time.Second
+
+// missRefreshTimeout bounds how long a miss refresh may hold up capture.
+const missRefreshTimeout = 3 * time.Second
+
 type podInfo struct {
 	namespace, name, workload, node string
 	ports                           map[uint16]bool
@@ -42,23 +50,32 @@ type Snapshot struct {
 	hostNetPods map[string][]*podInfo // node name -> host-network pods
 	services    map[netip.Addr][2]string
 	nodes       map[netip.Addr]string
+	podCIDRs    []nodeCIDR
 	updated     time.Time
+}
+
+type nodeCIDR struct {
+	prefix netip.Prefix
+	node   string
 }
 
 // Resolver maps IPs to Kubernetes identities using periodic list calls.
 // (v0.1 polls; informers/watches are a planned improvement.)
 type Resolver struct {
-	client   *Client
 	nodeName string
 	interval time.Duration
+	fetch    func(context.Context) (*Snapshot, error)
 
-	mu   sync.RWMutex
-	snap *Snapshot
+	mu        sync.RWMutex
+	snap      *Snapshot
+	refreshMu sync.Mutex // one miss refresh at a time
 }
 
 // NewResolver creates a Resolver for the agent running on nodeName.
 func NewResolver(c *Client, nodeName string, interval time.Duration) *Resolver {
-	return &Resolver{client: c, nodeName: nodeName, interval: interval, snap: &Snapshot{}}
+	r := &Resolver{nodeName: nodeName, interval: interval, snap: &Snapshot{}}
+	r.fetch = func(ctx context.Context) (*Snapshot, error) { return fetchSnapshot(ctx, c) }
+	return r
 }
 
 // Run refreshes the snapshot until ctx is done.
@@ -79,23 +96,38 @@ func (r *Resolver) Run(ctx context.Context) {
 
 // Refresh reloads pods, services and nodes.
 func (r *Resolver) Refresh(ctx context.Context) error {
+	s, err := r.fetch(ctx)
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	if s.updated.After(r.snap.updated) {
+		r.snap = s
+	}
+	r.mu.Unlock()
+	return nil
+}
+
+func fetchSnapshot(ctx context.Context, c *Client) (*Snapshot, error) {
 	var pods PodList
 	var svcs ServiceList
 	var nodes NodeList
-	if err := r.client.Get(ctx, "/api/v1/pods?fieldSelector=status.phase%3DRunning", &pods); err != nil {
-		return err
+	if err := c.Get(ctx, "/api/v1/pods?fieldSelector=status.phase%3DRunning", &pods); err != nil {
+		return nil, err
 	}
-	if err := r.client.Get(ctx, "/api/v1/services", &svcs); err != nil {
-		return err
+	if err := c.Get(ctx, "/api/v1/services", &svcs); err != nil {
+		return nil, err
 	}
-	if err := r.client.Get(ctx, "/api/v1/nodes", &nodes); err != nil {
-		return err
+	if err := c.Get(ctx, "/api/v1/nodes", &nodes); err != nil {
+		return nil, err
 	}
-	s := BuildSnapshot(pods, svcs, nodes)
-	r.mu.Lock()
-	r.snap = s
-	r.mu.Unlock()
-	return nil
+	return BuildSnapshot(pods, svcs, nodes), nil
+}
+
+func (r *Resolver) snapshot() *Snapshot {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.snap
 }
 
 // Ready reports whether at least one refresh has succeeded.
@@ -159,6 +191,9 @@ func BuildSnapshot(pods PodList, svcs ServiceList, nodes NodeList) *Snapshot {
 		// host-local IPAM never hands it to a pod. Traffic the node itself
 		// sends to local pods, such as kubelet probes, comes from there.
 		for _, cidr := range n.Spec.PodCIDRs {
+			if p, err := netip.ParsePrefix(cidr); err == nil {
+				s.podCIDRs = append(s.podCIDRs, nodeCIDR{p.Masked(), n.Metadata.Name})
+			}
 			if gw, ok := podCIDRGateway(cidr); ok {
 				if _, taken := s.nodes[gw]; !taken {
 					s.nodes[gw] = n.Metadata.Name
@@ -202,54 +237,96 @@ func WorkloadName(p *Pod) string {
 }
 
 // Resolve fills in the Kubernetes identity of ep in place.
+//
+// The snapshot can be up to one refresh interval old, and kubelet starts
+// probing a new pod within seconds, so an IP inside a node's pod CIDR that
+// the snapshot does not know is most likely a pod that just started. Rather
+// than record it under a bare IP for good, Resolve refreshes the snapshot
+// once (rate limited) and looks again.
 func (r *Resolver) Resolve(ep *model.Endpoint) {
-	r.mu.RLock()
-	s := r.snap
-	r.mu.RUnlock()
-	resolve(s, ep)
+	s := r.snapshot()
+	if !resolve(s, ep) {
+		return
+	}
+	if r.refreshAfterMiss(s) {
+		resolve(r.snapshot(), ep)
+	}
 }
 
-func resolve(s *Snapshot, ep *model.Endpoint) {
+// refreshAfterMiss refreshes the snapshot after a lookup in stale missed,
+// unless it is too fresh to be worth it. It reports whether a newer
+// snapshot is now in place.
+func (r *Resolver) refreshAfterMiss(stale *Snapshot) bool {
+	r.refreshMu.Lock()
+	defer r.refreshMu.Unlock()
+	if r.snapshot() != stale {
+		return true // another lookup refreshed while this one waited
+	}
+	if r.fetch == nil || time.Since(stale.updated) < missRefreshGap {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), missRefreshTimeout)
+	defer cancel()
+	if err := r.Refresh(ctx); err != nil {
+		slog.Warn("resolver refresh after miss failed", "err", err)
+		return false
+	}
+	return r.snapshot() != stale
+}
+
+// resolve fills in ep from s. It reports a miss: an IP inside a node's pod
+// CIDR that s has no pod for, which a fresher snapshot may know. On a miss
+// ep is still filled in, as a pod on that node named by its IP, so that the
+// node-local view and record ownership treat it like the pod it is.
+func resolve(s *Snapshot, ep *model.Endpoint) (miss bool) {
+	ep.Namespace, ep.Pod, ep.Node = "", "", ""
 	a, err := netip.ParseAddr(ep.IP)
 	if err != nil {
 		ep.Kind, ep.Workload = KindUnresolved, ep.IP
-		return
+		return false
 	}
 	a = a.Unmap()
 	if p, ok := s.pods[a]; ok {
 		setPod(ep, p)
-		return
+		return false
 	}
 	if node, ok := s.nodes[a]; ok {
 		// Host-network pod on that node listening on this port?
 		for _, p := range s.hostNetPods[node] {
 			if p.ports[ep.Port] {
 				setPod(ep, p)
-				return
+				return false
 			}
 		}
 		if comp, ok := wellKnownPorts[ep.Port]; ok {
 			for _, p := range s.hostNetPods[node] {
 				if p.workload == comp {
 					setPod(ep, p)
-					return
+					return false
 				}
 			}
 			ep.Kind, ep.Node, ep.Workload = KindNode, node, comp
-			return
+			return false
 		}
 		ep.Kind, ep.Node, ep.Workload = KindNode, node, "node/"+node
-		return
+		return false
+	}
+	for _, c := range s.podCIDRs {
+		if c.prefix.Contains(a) {
+			ep.Kind, ep.Node, ep.Workload = KindPod, c.node, ep.IP
+			return true
+		}
 	}
 	if svc, ok := s.services[a]; ok {
 		ep.Kind, ep.Namespace, ep.Workload = KindService, svc[0], "svc/"+svc[1]
-		return
+		return false
 	}
 	if s.updated.IsZero() {
 		ep.Kind, ep.Workload = KindUnresolved, ep.IP
-		return
+		return false
 	}
 	ep.Kind, ep.Workload = KindExternal, ep.IP
+	return false
 }
 
 func setPod(ep *model.Endpoint, p *podInfo) {

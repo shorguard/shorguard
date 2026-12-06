@@ -255,7 +255,7 @@ spec:
 - Only connections opened **after** the agent starts are observed.
 - TLS on non-TCP transports (QUIC) and TLS inside STARTTLS-style protocols other than Postgres are reported as `UNKNOWN`.
 - IPv6 packets with extension headers are skipped.
-- The resolver polls the API server every 15s; very short-lived pods may show as `external`.
+- The resolver polls the API server every 15s, and refreshes early when it sees an unknown IP in a pod CIDR (at most every 3s). A pod that comes and goes between refreshes shows under its IP instead of its name.
 - Packet capture is userspace; very high-throughput nodes will want the planned eBPF path.
 
 ## Contributing
