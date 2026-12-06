@@ -1,7 +1,7 @@
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X github.com/shorguard/shorguard/internal/version.Version=$(VERSION)
 
-.PHONY: all build test lint fuzz docker helm-lint demo demo-down e2e clean
+.PHONY: all build test lint fuzz docker helm-lint demo demo-down demo-gif e2e clean
 
 all: lint test build
 
@@ -31,6 +31,12 @@ demo:
 
 e2e:
 	./hack/e2e.sh
+
+# Re-record site/demo.gif and site/demo.mp4 against a running demo cluster.
+# Needs vhs (github.com/charmbracelet/vhs). CI does this on every main push.
+demo-gif:
+	go build -o bin/sgctl ./cmd/sgctl
+	PATH="$(CURDIR)/bin:$$PATH" vhs demo/demo.tape
 
 demo-down:
 	kind delete cluster --name shorguard-demo
