@@ -119,18 +119,23 @@ Two kinds of rows are left out unless you pass `-all`. The footer says how many 
 
 ## Install on a real cluster
 
-Until images are published, build and push the agent image yourself:
+Every release tag publishes:
+
+- the agent image `ghcr.io/shorguard/shorguard-agent` (linux/amd64 and linux/arm64)
+- the Helm chart `oci://ghcr.io/shorguard/charts/shorguard`
+- `sgctl` binaries for Linux, macOS and Windows on the [releases page](https://github.com/shorguard/shorguard/releases)
 
 ```bash
-docker build --target agent -t <registry>/shorguard-agent:0.1.0 .
-docker push <registry>/shorguard-agent:0.1.0
+helm install shorguard oci://ghcr.io/shorguard/charts/shorguard \
+  -n shorguard --create-namespace
 
-helm install shorguard deploy/helm/shorguard -n shorguard --create-namespace \
-  --set image.repository=<registry>/shorguard-agent --set image.tag=0.1.0
+# or from a checkout (uses the image tag matching the chart's appVersion)
+helm install shorguard deploy/helm/shorguard -n shorguard --create-namespace
 
-go build -o sgctl ./cmd/sgctl
-./sgctl map
+./sgctl map    # or: go build -o sgctl ./cmd/sgctl
 ```
+
+The agent image from `main` is published too, as `:main` and `:sha-<commit>`, for trying unreleased changes (`--set image.tag=main --set image.pullPolicy=Always`). To use your own registry, build with `docker build --target agent -t <registry>/shorguard-agent:<tag> .` and pass `--set image.repository=... --set image.tag=...`.
 
 `sgctl` uses your kubectl context and reads agents through the API server's pod proxy. Bind the `shorguard-reader` Role (created by the chart) to anyone who should run it.
 
@@ -197,8 +202,8 @@ AI infrastructure is where harvest-now-decrypt-later hurts most: training data, 
 - [x] `sgctl map` / `sgctl handshakes`, `-min-tier` CI gate
 - [x] Prometheus metrics
 - [x] Helm chart and kind demo
-- [ ] Published images (ghcr.io) and Helm repo
-- [ ] End-to-end test in CI (kind)
+- [x] Published images (ghcr.io) and Helm chart (OCI)
+- [x] End-to-end test in CI (kind)
 - [ ] Launch write-up tied to the NSA advisory
 
 ### v0.2: "The Inventory"

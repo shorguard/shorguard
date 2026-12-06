@@ -1,14 +1,18 @@
 # syntax=docker/dockerfile:1
-FROM golang:1.24 AS build
+# The build stage runs on the builder's own platform and cross-compiles for
+# TARGETOS/TARGETARCH, so multi-arch images need no emulation.
+FROM --platform=$BUILDPLATFORM golang:1.24 AS build
 WORKDIR /src
 COPY go.mod ./
 COPY cmd ./cmd
 COPY internal ./internal
 ARG VERSION=dev
+ARG TARGETOS
+ARG TARGETARCH
 ENV CGO_ENABLED=0
-RUN go build -trimpath -ldflags "-s -w -X github.com/shorguard/shorguard/internal/version.Version=${VERSION}" \
+RUN GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags "-s -w -X github.com/shorguard/shorguard/internal/version.Version=${VERSION}" \
       -o /out/shorguard-agent ./cmd/shorguard-agent && \
-    go build -trimpath -ldflags "-s -w -X github.com/shorguard/shorguard/internal/version.Version=${VERSION}" \
+    GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags "-s -w -X github.com/shorguard/shorguard/internal/version.Version=${VERSION}" \
       -o /out/sgctl ./cmd/sgctl
 
 # The agent needs CAP_NET_RAW for its AF_PACKET socket. The Helm chart drops
