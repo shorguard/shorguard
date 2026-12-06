@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>shorguard: see which Kubernetes traffic is actually quantum-safe</title>
+<meta name="description" content="shorguard passively watches real TLS handshakes between pods and tells you which connections negotiated post-quantum key exchange, which are still classical, and which are plaintext.">
+<meta name="theme-color" content="#0A0A0A">
+<link rel="icon" href="crest.svg" type="image/svg+xml">
+<meta property="og:type" content="website">
+<meta property="og:title" content="shorguard">
+<meta property="og:description" content="Know which of your Kubernetes workloads are actually quantum-safe. Not which ones you hope are.">
+<meta property="og:url" content="%BASE_URL%/">
+<meta property="og:image" content="%BASE_URL%/og.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="%BASE_URL%/og.png">
+<style>
+  :root {
+    --black: #0A0A0A;
+    --yellow: #FFC700;
+    --paper: #F2EFE6;
+    --ash: #9A958A;
+    --line: #26241F;
+    --plain: #FF5A4E;
+    --classical: #FFC700;
+    --pq: #7BD88F;
+    --cnsa2: #5CCFE6;
+    --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html { background: var(--black); }
+  body {
+    margin: 0;
+    color: var(--paper);
+    font: 17px/1.6 var(--sans);
+    background:
+      url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='41.57' height='72' viewBox='0 0 41.57 72'%3E%3Cpath d='M20.78 0L41.57 12V36L20.78 48L0 36V12ZM20.78 48V72' fill='none' stroke='%23FFC700' stroke-opacity='.045'/%3E%3C/svg%3E") top center / 41.57px 72px,
+      var(--black);
+  }
+  a { color: var(--yellow); }
+  code, pre, .mono { font-family: var(--mono); }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
+
+  header.nav { display: flex; align-items: center; justify-content: space-between; padding: 22px 0; }
+  .brand { display: flex; align-items: center; gap: 12px; color: var(--paper); text-decoration: none; font: 700 20px/1 var(--mono); letter-spacing: -.01em; }
+  .brand img { width: 34px; height: 34px; }
+  .nav nav { display: flex; gap: 22px; font-size: 15px; }
+  .nav nav a { color: var(--ash); text-decoration: none; }
+  .nav nav a:hover { color: var(--paper); }
+
+  .hero { padding: 56px 0 28px; text-align: center; }
+  .tag { display: inline-block; font: 600 12px/1 var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--black); background: var(--yellow); padding: 7px 10px; }
+  h1 { font: 800 clamp(36px, 6vw, 64px)/1.05 var(--sans); letter-spacing: -.03em; margin: 22px auto 18px; max-width: 900px; }
+  h1 em { font-style: normal; color: var(--yellow); }
+  .lede { color: var(--ash); font-size: 19px; max-width: 700px; margin: 0 auto 30px; }
+  .cta { display: flex; flex-wrap: wrap; gap: 12px; justify-content: center; }
+  .btn { display: inline-flex; align-items: center; gap: 8px; padding: 13px 20px; font: 600 15px/1 var(--mono); text-decoration: none; border: 2px solid var(--yellow); }
+  .btn.primary { background: var(--yellow); color: var(--black); }
+  .btn.ghost { color: var(--yellow); }
+  .btn:hover { filter: brightness(1.08); }
+
+  .term { margin: 48px auto 0; max-width: 1040px; border: 1px solid var(--line); background: #0A0A0A; box-shadow: 0 0 0 6px rgba(255,199,0,.06), 0 30px 80px rgba(0,0,0,.6); }
+  .term .bar { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--line); font: 12px/1 var(--mono); color: var(--ash); }
+  .term .bar i { width: 10px; height: 10px; border: 1.5px solid var(--ash); transform: rotate(30deg); clip-path: polygon(50% 0, 100% 25%, 100% 75%, 50% 100%, 0 75%, 0 25%); background: var(--line); }
+  .term .bar span { margin-left: auto; }
+  .term video, .term img { display: block; width: 100%; height: auto; aspect-ratio: 1480 / 540; background: #0A0A0A; }
+
+  .tiers { display: grid; grid-template-columns: repeat(5, 1fr); gap: 1px; background: var(--line); border: 1px solid var(--line); margin: 72px 0 0; }
+  .tier { background: var(--black); padding: 20px 18px; }
+  .tier b { font: 700 14px/1 var(--mono); letter-spacing: .04em; }
+  .tier p { margin: 10px 0 0; font-size: 14px; color: var(--ash); line-height: 1.45; }
+  .tier small { display: block; margin-top: 10px; font: 12px/1.4 var(--mono); color: var(--ash); opacity: .8; }
+
+  section { padding: 84px 0 0; }
+  h2 { font: 800 clamp(26px, 3.4vw, 38px)/1.15 var(--sans); letter-spacing: -.02em; margin: 0 0 14px; }
+  .kicker { font: 600 12px/1 var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--yellow); margin-bottom: 14px; }
+  .sub { color: var(--ash); max-width: 720px; margin: 0 0 34px; }
+
+  .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; }
+  .card { border: 1px solid var(--line); padding: 24px; background: rgba(10,10,10,.85); }
+  .card h3 { margin: 0 0 8px; font-size: 18px; }
+  .card p { margin: 0; color: var(--ash); font-size: 15.5px; }
+  .card .n { font: 700 13px/1 var(--mono); color: var(--yellow); margin-bottom: 14px; display: block; }
+
+  .findings { width: 100%; border-collapse: collapse; font-size: 15px; }
+  .findings td { padding: 12px 14px; border-top: 1px solid var(--line); vertical-align: top; }
+  .findings td:first-child { font-family: var(--mono); color: var(--yellow); white-space: nowrap; width: 1%; }
+  .findings td:last-child { color: var(--ash); }
+  .findings strong { color: var(--paper); font-weight: 600; }
+
+  pre { margin: 0; padding: 20px 22px; background: #11100E; border: 1px solid var(--line); overflow-x: auto; font-size: 14.5px; line-height: 1.65; color: var(--paper); }
+  pre .c { color: var(--ash); }
+  pre .p { color: var(--yellow); user-select: none; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+  .two h3 { font: 600 13px/1 var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--ash); margin: 0 0 12px; }
+
+  .quote { border-left: 4px solid var(--yellow); padding: 6px 0 6px 22px; }
+  .quote ol { margin: 14px 0 0; padding-left: 22px; color: var(--ash); }
+  .quote ol strong { color: var(--paper); }
+
+  footer { margin-top: 100px; border-top: 1px solid var(--line); padding: 28px 0 40px; color: var(--ash); font-size: 14px; display: flex; flex-wrap: wrap; gap: 14px; justify-content: space-between; align-items: center; }
+  footer a { color: var(--ash); }
+
+  @media (max-width: 860px) {
+    .tiers { grid-template-columns: repeat(2, 1fr); }
+    .grid3, .two { grid-template-columns: 1fr; }
+    .nav nav a.hide-sm { display: none; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="nav">
+    <a class="brand" href="./"><img src="crest.svg" alt="">shorguard</a>
+    <nav>
+      <a class="hide-sm" href="#how">How it works</a>
+      <a class="hide-sm" href="#try">Try it</a>
+      <a href="https://github.com/shorguard/shorguard">GitHub</a>
+    </nav>
+  </header>
+
+  <main>
+    <div class="hero">
+      <span class="tag">Open source · Apache-2.0</span>
+      <h1>Know which workloads are <em>actually</em> quantum&#8209;safe.</h1>
+      <p class="lede">Not which ones you hope are. shorguard watches the real TLS handshakes between your pods and maps every connection's key exchange: plaintext, classical, post-quantum, or CNSA&nbsp;2.0.</p>
+      <div class="cta">
+        <a class="btn primary" href="#try">Try it in 5 minutes</a>
+        <a class="btn ghost" href="https://github.com/shorguard/shorguard">View on GitHub</a>
+      </div>
+
+      <div class="term">
+        <div class="bar"><i></i><i></i><i></i><span>sgctl against the kind demo cluster, recorded in CI</span></div>
+        <video autoplay loop muted playsinline poster="demo.gif" aria-label="Terminal recording: sgctl map lists pod-to-pod connections by quantum readiness tier, then sgctl map -min-tier PQ exits with status 2">
+          <source src="demo.mp4" type="video/mp4">
+          <img src="demo.gif" alt="Terminal recording of sgctl map">
+        </video>
+      </div>
+    </div>
+
+    <div class="tiers" aria-label="Readiness tiers">
+      <div class="tier"><b style="color:var(--plain)">PLAINTEXT</b><p>No TLS at all.</p><small>http, h2c, postgres</small></div>
+      <div class="tier"><b style="color:var(--classical)">CLASSICAL</b><p>Encrypted today, harvestable for later.</p><small>x25519, secp256r1, TLS 1.2</small></div>
+      <div class="tier"><b style="color:var(--pq)">PQ</b><p>Quantum-resistant key exchange.</p><small>X25519MLKEM768</small></div>
+      <div class="tier"><b style="color:var(--cnsa2)">CNSA2</b><p>ML-KEM-1024, the CNSA 2.0 level.</p><small>MLKEM1024, SecP384r1MLKEM1024</small></div>
+      <div class="tier"><b style="color:var(--ash)">UNKNOWN</b><p>Not TLS, not a protocol we recognise.</p><small>hidden by default</small></div>
+    </div>
+
+    <section id="why">
+      <div class="quote">
+        <div class="kicker">Why now</div>
+        <h2>The NSA says start now. Step one is an inventory.</h2>
+        <p class="sub" style="margin:0">On December 2, 2026 the NSA told National Security System owners to immediately accelerate the move to post-quantum cryptography, because adversaries are already collecting encrypted traffic to decrypt later. Its process:</p>
+        <ol>
+          <li><strong>Inventory</strong> cryptographic dependencies</li>
+          <li><strong>Assess</strong> risk</li>
+          <li><strong>Triage</strong> and implement</li>
+        </ol>
+        <p class="sub" style="margin-top:14px">Kubernetes has no native way to do any of it. shorguard automates steps one and two for what is actually running, and hands you the evidence for step three.</p>
+      </div>
+    </section>
+
+    <section id="how">
+      <div class="kicker">How it works</div>
+      <h2>Reads the hello. Never the payload.</h2>
+      <p class="sub">A DaemonSet agent follows each new TCP connection just long enough to read its cleartext opening, then forgets it. In TLS 1.3 the chosen key exchange group sits in the ServerHello in the clear, so nothing is decrypted and no keys are touched.</p>
+      <div class="grid3">
+        <div class="card"><span class="n">01 / observe</span><h3>Passive capture</h3><p>One <code>AF_PACKET</code> socket per node. No sidecars, no mesh, no app changes, read-only RBAC.</p></div>
+        <div class="card"><span class="n">02 / attribute</span><h3>Real workloads</h3><p>Connections resolve to Deployments, StatefulSets and DaemonSets after Service DNAT, counted once cluster-wide.</p></div>
+        <div class="card"><span class="n">03 / gate</span><h3>Fail the build</h3><p><code>sgctl map -min-tier PQ</code> exits 2 when anything shown is below the bar. Drop it into CI or a cron job.</p></div>
+      </div>
+    </section>
+
+    <section id="findings">
+      <div class="kicker">Findings</div>
+      <h2>Tells you which side to fix.</h2>
+      <p class="sub">Mixed Go and OpenSSL versions fall back to classical crypto without a word. shorguard compares what the client offered with what the server picked.</p>
+      <table class="findings">
+        <tr><td>server_declined_pq</td><td>The client offered a PQ group and the server picked a classical one. <strong>Fix the server.</strong></td></tr>
+        <tr><td>client_no_pq</td><td>The client never offered a PQ group. <strong>Fix the client.</strong></td></tr>
+        <tr><td>mixed_tiers</td><td>The same workload pair negotiated different tiers over time: version skew, partial rollout, or a downgrade.</td></tr>
+        <tr><td>legacy_tls</td><td>TLS 1.2 or older, which has no standard PQ key exchange.</td></tr>
+        <tr><td>deprecated_group</td><td>A pre-standard draft group such as <code>X25519Kyber768Draft00</code>.</td></tr>
+        <tr><td>plaintext</td><td>No TLS at all, including Postgres without SSL. Hello, pgvector.</td></tr>
+      </table>
+    </section>
+
+    <section id="try">
+      <div class="kicker">Try it</div>
+      <h2>Five minutes on kind, or straight onto a cluster.</h2>
+      <p class="sub">The demo spins up payments, RAG, LLM serving, an MCP tool server and an ML-KEM-1024 model registry, each built to land in a different tier.</p>
+      <div class="two">
+        <div>
+          <h3>Local demo</h3>
+<pre><span class="c"># needs docker, kind, kubectl, helm, Go 1.24+</span>
+<span class="p">$ </span>git clone https://github.com/shorguard/shorguard
+<span class="p">$ </span>cd shorguard &amp;&amp; make demo
+<span class="p">$ </span>go run ./cmd/sgctl map -min-tier PQ</pre>
+        </div>
+        <div>
+          <h3>Your cluster</h3>
+<pre><span class="p">$ </span>helm install shorguard \
+    oci://ghcr.io/shorguard/charts/shorguard \
+    -n shorguard --create-namespace
+<span class="c"># sgctl binaries: GitHub releases</span>
+<span class="p">$ </span>sgctl map</pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="principles">
+      <div class="kicker">Principles</div>
+      <h2>Runs privileged on every node, so it stays small.</h2>
+      <div class="grid3">
+        <div class="card"><h3>Never rolls its own crypto</h3><p>It observes and reports. Remediation uses your platform's own libraries.</p></div>
+        <div class="card"><h3>Payload-blind</h3><p>Only the cleartext handshake is parsed. No application data is captured or stored.</p></div>
+        <div class="card"><h3>Zero dependencies</h3><p>The agent's supply chain is the Go standard library and nothing else.</p></div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <span class="brand" style="font-size:15px"><img src="crest.svg" alt="" style="width:22px;height:22px">shorguard</span>
+    <span>Apache-2.0 · <a href="https://github.com/shorguard/shorguard">GitHub</a> · <a href="https://github.com/shorguard/shorguard/releases">Releases</a> · <a href="https://github.com/shorguard/shorguard/blob/main/CONTRIBUTING.md">Contributing</a></span>
+  </footer>
+</div>
+</body>
+</html>

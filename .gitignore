@@ -11,3 +11,5 @@ coverage.*
 .idea/
 .vscode/
 .DS_Store
+site/demo.gif
+site/demo.mp4

@@ -39,7 +39,8 @@ Common flags:
   -o table|json          output format (default table)
 
 map flags:
-  -n NS                  only show connections whose source or destination is in NS
+  -n NS[,NS]             only show connections whose source or destination is
+                         in one of these namespaces
   -all                   also show node-local traffic (kubelet probes and other
                          connections from a node or hostNetwork pod to a
                          workload pod) and UNKNOWN (non-TLS, unrecognised)
@@ -201,7 +202,7 @@ func cmdMap(args []string) error {
 	fs := flag.NewFlagSet("map", flag.ExitOnError)
 	var src source
 	src.register(fs)
-	ns := fs.String("n", "", "namespace filter")
+	ns := fs.String("n", "", "namespace filter (comma-separated)")
 	all := fs.Bool("all", false, "also show node-local (kubelet probe, hostNetwork) and UNKNOWN connections")
 	minTierFlag := fs.String("min-tier", "", "fail (exit 2) if any shown connection is below this tier")
 	fs.Parse(args)

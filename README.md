@@ -6,6 +6,12 @@ shorguard passively observes real TLS handshakes between pods, classifies every 
 
 It never implements cryptography, never decrypts traffic, and never touches private keys. It watches, inventories and scores.
 
+<p align="center">
+  <img src="https://shorguard.github.io/shorguard/demo.gif" alt="sgctl map listing pod-to-pod connections by quantum readiness tier against the kind demo cluster, then sgctl map -min-tier PQ exiting 2" width="900">
+</p>
+
+<p align="center"><sub>Recorded in CI against the <a href="#try-it-in-5-minutes-kind">kind demo</a> from <a href="demo/demo.tape"><code>demo/demo.tape</code></a>. Site: <a href="https://shorguard.github.io/shorguard/">shorguard.github.io/shorguard</a></sub></p>
+
 > **Status: v0.1 pre-alpha.** The node agent and `sgctl map` work. Inventory (CBOM), policy CRDs and enforcement are on the [roadmap](#roadmap). Contributors welcome.
 
 ---
@@ -101,7 +107,7 @@ ml-training/trainer        ml-training/model-registry  8443  CNSA2      MLKEM102
 Then:
 
 ```bash
-go run ./cmd/sgctl map -n payments          # one namespace
+go run ./cmd/sgctl map -n payments          # one namespace (or a comma-separated list)
 go run ./cmd/sgctl handshakes -limit 10     # individual handshakes, offered vs selected groups
 go run ./cmd/sgctl map -min-tier PQ         # exits 2 if anything is below PQ (CI gate)
 go run ./cmd/sgctl map -all                 # also show kubelet probes and UNKNOWN rows

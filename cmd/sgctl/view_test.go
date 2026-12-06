@@ -58,6 +58,8 @@ func TestSelectEdges(t *testing.T) {
 		{"namespace", viewOpts{namespace: "ml-serving"}, 0, 1, 0, 0},
 		{"namespace all", viewOpts{namespace: "ml-serving", all: true}, 1, 0, 0, 1},
 		{"kube-system", viewOpts{namespace: "kube-system"}, 2, 1, 0, 0},
+		{"namespace list", viewOpts{namespace: "ml-serving, kube-system"}, 2, 2, 0, 0},
+		{"namespace list all", viewOpts{namespace: "ml-serving,kube-system", all: true}, 4, 0, 0, 2},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

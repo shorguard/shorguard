@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<!-- Source of site/og.png, the 1280x640 social preview. Rebuild with:
+     node hack/og/render.js -->
+<html><head><meta charset="utf-8"><style>
+  html, body { margin: 0; }
+  body {
+    width: 1280px; height: 640px; overflow: hidden; position: relative;
+    color: #F2EFE6; font-family: "Inter", "Helvetica Neue", Arial, sans-serif;
+    background:
+      url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='41.57' height='72' viewBox='0 0 41.57 72'%3E%3Cpath d='M20.78 0L41.57 12V36L20.78 48L0 36V12ZM20.78 48V72' fill='none' stroke='%23FFC700' stroke-opacity='.06'/%3E%3C/svg%3E") 0 0 / 41.57px 72px,
+      radial-gradient(900px 600px at 82% 50%, rgba(255,199,0,.10), transparent 60%),
+      #0A0A0A;
+  }
+  .stripe { position: absolute; left: 0; top: 0; bottom: 0; width: 14px; background: #FFC700; }
+  .crest { position: absolute; right: 90px; top: 115px; width: 410px; height: 410px; }
+  .text { position: absolute; left: 88px; top: 92px; width: 700px; }
+  .mark { font: 800 34px/1 "JetBrains Mono", Menlo, Consolas, monospace; letter-spacing: -.01em; color: #FFC700; }
+  h1 { margin: 34px 0 0; font-size: 66px; line-height: 1.04; font-weight: 800; letter-spacing: -.03em; }
+  h1 em { font-style: normal; color: #FFC700; }
+  p { margin: 24px 0 0; font-size: 26px; line-height: 1.4; color: #9A958A; max-width: 620px; }
+  .tiers { position: absolute; left: 88px; bottom: 74px; display: flex; gap: 12px; font: 700 19px/1 "JetBrains Mono", Menlo, Consolas, monospace; }
+  .tiers span { padding: 11px 14px; border: 2px solid currentColor; letter-spacing: .03em; }
+  .url { position: absolute; right: 90px; bottom: 82px; font: 500 20px/1 "JetBrains Mono", Menlo, Consolas, monospace; color: #9A958A; }
+</style></head><body>
+  <div class="stripe"></div>
+  <div class="text">
+    <div class="mark">shorguard</div>
+    <h1>Which pods are <em>actually</em> quantum&#8209;safe?</h1>
+    <p>Passive TLS handshake map for Kubernetes.<br>No decryption, no sidecars, no keys.</p>
+  </div>
+  <img class="crest" src="../../site/crest.svg" alt="">
+  <div class="tiers">
+    <span style="color:#FF5A4E">PLAINTEXT</span>
+    <span style="color:#FFC700">CLASSICAL</span>
+    <span style="color:#7BD88F">PQ</span>
+    <span style="color:#5CCFE6">CNSA2</span>
+  </div>
+  <div class="url">github.com/shorguard/shorguard</div>
+</body></html>

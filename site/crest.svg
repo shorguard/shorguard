@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" role="img" aria-label="shorguard crest">
+  <g fill="none" stroke="#FFC700" stroke-linejoin="round">
+    <polygon stroke-width="6" points="50,6 88.1,28 88.1,72 50,94 11.9,72 11.9,28"/>
+    <polygon stroke-width="4" points="50,24 72.5,37 72.5,63 50,76 27.5,63 27.5,37"/>
+    <path stroke-width="4" d="M50 6V24M88.1 28L72.5 37M88.1 72L72.5 63M50 94V76M11.9 72L27.5 63M11.9 28L27.5 37"/>
+  </g>
+  <polygon fill="#FFC700" points="50,40 58.66,45 58.66,55 50,60 41.34,55 41.34,45"/>
+</svg>
