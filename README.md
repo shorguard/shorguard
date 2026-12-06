@@ -7,7 +7,7 @@ shorguard passively observes real TLS handshakes between pods, classifies every 
 It never implements cryptography, never decrypts traffic, and never touches private keys. It watches, inventories and scores.
 
 <p align="center">
-  <img src="site/demo.gif" alt="sgctl map listing pod-to-pod connections by quantum readiness tier against the kind demo cluster, then sgctl map -min-tier PQ exiting 2" width="900">
+  <img src="https://shorguard.github.io/shorguard/demo.gif" alt="sgctl map listing pod-to-pod connections by quantum readiness tier against the kind demo cluster, then sgctl map -min-tier PQ exiting 2" width="900">
 </p>
 
 <p align="center"><sub>Recorded in CI against the <a href="#try-it-in-5-minutes-kind">kind demo</a> from <a href="demo/demo.tape"><code>demo/demo.tape</code></a>. Site: <a href="https://shorguard.github.io/shorguard/">shorguard.github.io/shorguard</a></sub></p>

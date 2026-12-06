@@ -44,10 +44,19 @@ jobs:
       - name: put sgctl on PATH
         run: echo "$GITHUB_WORKSPACE/bin" >> "$GITHUB_PATH"
       - name: record
-        uses: charmbracelet/vhs-action@v2
+        uses: charmbracelet/vhs-action@v3
         with:
           path: demo/demo.tape
           install-fonts: true
+      - name: TEMP preview frames
+        if: github.event_name == 'pull_request'
+        run: |
+          mkdir -p /tmp/f
+          d=$(ffprobe -v error -show_entries format=duration -of csv=p=0 site/demo.mp4); echo "duration $d"
+          for t in 3 8 14 19 24; do ffmpeg -loglevel error -y -ss $t -i site/demo.mp4 -frames:v 1 -vf scale=1100:-1 /tmp/f/$t.png || true; done
+          ffmpeg -loglevel error -y -sseof -0.3 -i site/demo.mp4 -frames:v 1 -vf scale=1100:-1 /tmp/f/last.png
+          ls -la site /tmp/f
+          for f in /tmp/f/*.png; do echo "BEGIN $f"; base64 -w 200 "$f"; echo "END $f"; done
       - uses: actions/upload-artifact@v4
         with:
           name: demo
