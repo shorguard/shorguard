@@ -1,0 +1,89 @@
+name: demo
+
+# Records the terminal demo (demo/demo.tape) against the kind demo cluster and
+# publishes the landing page in site/ to GitHub Pages with the fresh recording.
+# Pull requests that touch the demo, sgctl or the site record it too and attach
+# the result as an artifact, without deploying.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - demo/**
+      - cmd/sgctl/**
+      - site/**
+      - .github/workflows/demo.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: demo-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: azure/setup-helm@v4
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: shorguard-demo
+          config: demo/kind-config.yaml
+      # Brings up the demo and waits until every tier the demo is built to
+      # show is on the map, so the recording never catches a half-empty one.
+      - name: bring up demo cluster
+        run: ./hack/e2e.sh
+      - name: put sgctl on PATH
+        run: echo "$GITHUB_WORKSPACE/bin" >> "$GITHUB_PATH"
+      - name: record
+        uses: charmbracelet/vhs-action@v2
+        with:
+          path: demo/demo.tape
+          install-fonts: true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: demo
+          path: |
+            site/demo.gif
+            site/demo.mp4
+      - name: set page base URL
+        if: github.event_name != 'pull_request'
+        id: pages
+        uses: actions/configure-pages@v5
+      - name: build site
+        if: github.event_name != 'pull_request'
+        env:
+          BASE_URL: ${{ steps.pages.outputs.base_url }}
+        run: |
+          mkdir -p _site
+          cp -r site/. _site/
+          sed -i "s#%BASE_URL%#${BASE_URL%/}#g" _site/index.html
+      - if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    if: github.event_name != 'pull_request'
+    needs: record
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
