@@ -1,7 +1,6 @@
 package k8s
 
 import (
-	"context"
 	"encoding/json"
 	"net/netip"
 	"testing"
@@ -97,50 +96,73 @@ func TestShouldRecord(t *testing.T) {
 	}
 }
 
-// A kubelet probe to a pod that started after the last refresh: the miss
-// refreshes the snapshot and the pod resolves by name.
-func TestResolveRefreshesOnPodCIDRMiss(t *testing.T) {
-	old := snap(t)
-	old.updated = time.Now().Add(-10 * time.Second)
+// A handshake with a pod that started after the last refresh is held until
+// a refresh knows the pod, then recorded by name.
+func TestHoldUntilResolved(t *testing.T) {
+	r := &Resolver{nodeName: "worker-1", snap: snap(t), kick: make(chan struct{}, 1)}
+	var got []*model.Handshake
+	rec := func(h *model.Handshake) { got = append(got, h) }
 
+	h := &model.Handshake{
+		Client: model.Endpoint{IP: "10.244.1.1", Port: 41234}, // kubelet, via the CNI gateway
+		Server: model.Endpoint{IP: "10.244.1.7", Port: 8080},  // new llm-server pod
+	}
+	miss := r.Resolve(&h.Client)
+	miss = r.Resolve(&h.Server) || miss
+	if !miss {
+		t.Fatal("unknown pod-CIDR IP should be a miss")
+	}
+	if h.Server.Kind != KindPod || h.Server.Node != "worker-1" || h.Server.Workload != "10.244.1.7" {
+		t.Fatalf("fallback = %+v, want unnamed pod on worker-1", h.Server)
+	}
+	if !r.ShouldRecord(h) {
+		t.Fatal("unnamed pod on this node should be owned here")
+	}
+	r.Hold(h, rec)
+	select {
+	case <-r.kick:
+	default:
+		t.Error("Hold should ask for an early refresh")
+	}
+
+	// A refresh that still lacks the pod keeps it held and asks again.
+	r.releaseHeld(time.Now())
+	if len(got) != 0 {
+		t.Fatalf("recorded %d before the pod resolved", len(got))
+	}
+	select {
+	case <-r.kick:
+	default:
+		t.Error("still-held handshakes should ask for another refresh")
+	}
+
+	// The next snapshot knows the pod.
 	fresh := snap(t)
 	fresh.pods[mustAddr(t, "10.244.1.7")] = &podInfo{namespace: "ml-serving", name: "llm-server-abc", workload: "llm-server", node: "worker-1"}
+	r.snap = fresh
+	r.releaseHeld(time.Now())
+	if len(got) != 1 {
+		t.Fatalf("recorded %d, want 1", len(got))
+	}
+	if s := got[0].Server; s.Namespace != "ml-serving" || s.Workload != "llm-server" {
+		t.Errorf("server = %+v, want ml-serving/llm-server", s)
+	}
+	if c := got[0].Client; c.Kind != KindNode || c.Workload != "node/worker-1" {
+		t.Errorf("client = %+v, want node/worker-1", c)
+	}
+}
 
-	fetches := 0
-	r := &Resolver{nodeName: "worker-1", snap: old, fetch: func(context.Context) (*Snapshot, error) {
-		fetches++
-		return fresh, nil
-	}}
-
-	ep := model.Endpoint{IP: "10.244.1.7", Port: 8080}
-	r.Resolve(&ep)
-	if ep.Kind != KindPod || ep.Namespace != "ml-serving" || ep.Workload != "llm-server" || ep.Node != "worker-1" {
-		t.Fatalf("got %+v, want ml-serving/llm-server on worker-1", ep)
-	}
-	if fetches != 1 {
-		t.Fatalf("fetches = %d, want 1", fetches)
-	}
-
-	// A second unknown IP right away does not refresh again (rate limit),
-	// and still lands as a pod on the CIDR's node.
-	ep = model.Endpoint{IP: "10.244.1.8", Port: 8080}
-	r.Resolve(&ep)
-	if fetches != 1 {
-		t.Errorf("fetches = %d after a fresh snapshot, want 1", fetches)
-	}
-	if ep.Kind != KindPod || ep.Node != "worker-1" || ep.Workload != "10.244.1.8" || ep.Namespace != "" {
-		t.Errorf("got %+v, want unnamed pod on worker-1", ep)
-	}
-	if !r.ShouldRecord(&model.Handshake{Client: model.Endpoint{Kind: KindNode, Node: "worker-1"}, Server: ep}) {
-		t.Error("unnamed pod on this node should be recorded here")
-	}
-
-	// IPs outside every pod CIDR never trigger a refresh.
-	r.snap.updated = time.Now().Add(-time.Minute)
-	ep = model.Endpoint{IP: "93.184.216.34", Port: 443}
-	r.Resolve(&ep)
-	if fetches != 1 {
-		t.Errorf("external IP triggered a refresh")
+// A pod that never shows up is recorded under its IP after maxHold.
+func TestHoldGivesUp(t *testing.T) {
+	r := &Resolver{nodeName: "worker-1", snap: snap(t), kick: make(chan struct{}, 1)}
+	var got []*model.Handshake
+	h := &model.Handshake{Client: model.Endpoint{IP: "10.244.1.9", Port: 5000}, Server: model.Endpoint{IP: "10.244.1.5", Port: 8443}}
+	r.Resolve(&h.Client)
+	r.Resolve(&h.Server)
+	r.Hold(h, func(h *model.Handshake) { got = append(got, h) })
+	r.releaseHeld(time.Now().Add(maxHold))
+	if len(got) != 1 || got[0].Client.Workload != "10.244.1.9" || got[0].Server.Workload != "ledger" {
+		t.Fatalf("got %+v, want 10.244.1.9 -> ledger recorded", got)
 	}
 }
 

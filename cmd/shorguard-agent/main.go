@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -72,20 +73,33 @@ func run(ctx context.Context, listen string, noK8s bool, nodeName string, refres
 	defer src.Close()
 
 	logger := json.NewEncoder(os.Stdout)
+	var logMu sync.Mutex
+	record := func(h *model.Handshake) {
+		if st.Add(h) && logHS {
+			logMu.Lock()
+			_ = logger.Encode(h)
+			logMu.Unlock()
+		}
+	}
 	tracker := capture.NewTracker(func(h *model.Handshake) {
-		if resolver != nil {
-			resolver.Resolve(&h.Client)
-			resolver.Resolve(&h.Server)
-			if !resolver.ShouldRecord(h) {
-				return
-			}
-		} else {
+		if resolver == nil {
 			h.Client.Kind, h.Client.Workload = k8s.KindUnresolved, h.Client.IP
 			h.Server.Kind, h.Server.Workload = k8s.KindUnresolved, h.Server.IP
+			record(h)
+			return
 		}
-		if st.Add(h) && logHS {
-			_ = logger.Encode(h)
+		miss := resolver.Resolve(&h.Client)
+		miss = resolver.Resolve(&h.Server) || miss
+		if !resolver.ShouldRecord(h) {
+			return
 		}
+		if miss {
+			// Most likely a pod newer than the resolver's snapshot: wait
+			// for a refresh so it is recorded by name.
+			resolver.Hold(h, record)
+			return
+		}
+		record(h)
 	}, src.InterfaceName)
 
 	srv := &http.Server{Addr: listen, Handler: st.Handler(ready), ReadHeaderTimeout: 5 * time.Second}

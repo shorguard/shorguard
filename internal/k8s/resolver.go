@@ -31,13 +31,22 @@ var wellKnownPorts = map[uint16]string{
 	10259: "kube-scheduler",
 }
 
-// missRefreshGap is how old the snapshot must be before a lookup miss inside
-// a pod CIDR triggers an immediate refresh. It bounds the extra API load
-// when an IP stays unknown (a pod that is not Running yet, for example).
-const missRefreshGap = 3 * time.Second
+// Handshakes with an endpoint inside a pod CIDR that the snapshot does not
+// know are held back rather than recorded under a bare IP: the endpoint is
+// almost always a pod that started after the last refresh (kubelet probes a
+// new pod within seconds, and its peers connect as soon as it is up). While
+// any are held, the snapshot refreshes every missRefreshGap, which bounds the
+// extra API load. A handshake still unknown after maxHold is recorded as is.
+const (
+	missRefreshGap = 2 * time.Second
+	maxHold        = 30 * time.Second
+)
 
-// missRefreshTimeout bounds how long a miss refresh may hold up capture.
-const missRefreshTimeout = 3 * time.Second
+type heldHandshake struct {
+	h      *model.Handshake
+	record func(*model.Handshake)
+	since  time.Time
+}
 
 type podInfo struct {
 	namespace, name, workload, node string
@@ -66,19 +75,23 @@ type Resolver struct {
 	interval time.Duration
 	fetch    func(context.Context) (*Snapshot, error)
 
-	mu        sync.RWMutex
-	snap      *Snapshot
-	refreshMu sync.Mutex // one miss refresh at a time
+	mu   sync.RWMutex
+	snap *Snapshot
+
+	heldMu sync.Mutex
+	held   []heldHandshake
+	kick   chan struct{} // asks Run for an early refresh
 }
 
 // NewResolver creates a Resolver for the agent running on nodeName.
 func NewResolver(c *Client, nodeName string, interval time.Duration) *Resolver {
-	r := &Resolver{nodeName: nodeName, interval: interval, snap: &Snapshot{}}
+	r := &Resolver{nodeName: nodeName, interval: interval, snap: &Snapshot{}, kick: make(chan struct{}, 1)}
 	r.fetch = func(ctx context.Context) (*Snapshot, error) { return fetchSnapshot(ctx, c) }
 	return r
 }
 
-// Run refreshes the snapshot until ctx is done.
+// Run refreshes the snapshot until ctx is done: every interval, and every
+// missRefreshGap while handshakes are held.
 func (r *Resolver) Run(ctx context.Context) {
 	t := time.NewTicker(r.interval)
 	defer t.Stop()
@@ -86,11 +99,68 @@ func (r *Resolver) Run(ctx context.Context) {
 		if err := r.Refresh(ctx); err != nil {
 			slog.Warn("resolver refresh failed", "err", err)
 		}
+		r.releaseHeld(time.Now())
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+		case <-r.kick:
+			// Space early refreshes out.
+			if wait := missRefreshGap - time.Since(r.snapshot().updated); wait > 0 {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(wait):
+				}
+			}
 		}
+	}
+}
+
+// Hold defers record(h) until both endpoints resolve, or maxHold passes.
+// Call it for a handshake where Resolve reported a miss.
+func (r *Resolver) Hold(h *model.Handshake, record func(*model.Handshake)) {
+	r.heldMu.Lock()
+	r.held = append(r.held, heldHandshake{h, record, time.Now()})
+	r.heldMu.Unlock()
+	r.requestRefresh()
+}
+
+func (r *Resolver) requestRefresh() {
+	select {
+	case r.kick <- struct{}{}:
+	default:
+	}
+}
+
+// releaseHeld resolves held handshakes against the current snapshot and
+// records those that now resolve or have waited maxHold.
+func (r *Resolver) releaseHeld(now time.Time) {
+	r.heldMu.Lock()
+	held := r.held
+	r.held = nil
+	r.heldMu.Unlock()
+	if len(held) == 0 {
+		return
+	}
+	s := r.snapshot()
+	var keep []heldHandshake
+	for _, x := range held {
+		miss := resolve(s, &x.h.Client)
+		miss = resolve(s, &x.h.Server) || miss
+		if miss && now.Sub(x.since) < maxHold {
+			keep = append(keep, x)
+			continue
+		}
+		if r.ShouldRecord(x.h) {
+			x.record(x.h)
+		}
+	}
+	if len(keep) > 0 {
+		r.heldMu.Lock()
+		r.held = append(keep, r.held...)
+		r.heldMu.Unlock()
+		r.requestRefresh()
 	}
 }
 
@@ -236,42 +306,12 @@ func WorkloadName(p *Pod) string {
 	return p.Metadata.Name
 }
 
-// Resolve fills in the Kubernetes identity of ep in place.
-//
-// The snapshot can be up to one refresh interval old, and kubelet starts
-// probing a new pod within seconds, so an IP inside a node's pod CIDR that
-// the snapshot does not know is most likely a pod that just started. Rather
-// than record it under a bare IP for good, Resolve refreshes the snapshot
-// once (rate limited) and looks again.
-func (r *Resolver) Resolve(ep *model.Endpoint) {
-	s := r.snapshot()
-	if !resolve(s, ep) {
-		return
-	}
-	if r.refreshAfterMiss(s) {
-		resolve(r.snapshot(), ep)
-	}
-}
-
-// refreshAfterMiss refreshes the snapshot after a lookup in stale missed,
-// unless it is too fresh to be worth it. It reports whether a newer
-// snapshot is now in place.
-func (r *Resolver) refreshAfterMiss(stale *Snapshot) bool {
-	r.refreshMu.Lock()
-	defer r.refreshMu.Unlock()
-	if r.snapshot() != stale {
-		return true // another lookup refreshed while this one waited
-	}
-	if r.fetch == nil || time.Since(stale.updated) < missRefreshGap {
-		return false
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), missRefreshTimeout)
-	defer cancel()
-	if err := r.Refresh(ctx); err != nil {
-		slog.Warn("resolver refresh after miss failed", "err", err)
-		return false
-	}
-	return r.snapshot() != stale
+// Resolve fills in the Kubernetes identity of ep in place. It reports a
+// miss: an IP inside a node's pod CIDR that the snapshot has no pod for yet.
+// ep is still filled in then (see resolve), so ShouldRecord works on it, and
+// the caller should Hold the handshake instead of recording it right away.
+func (r *Resolver) Resolve(ep *model.Endpoint) (miss bool) {
+	return resolve(r.snapshot(), ep)
 }
 
 // resolve fills in ep from s. It reports a miss: an IP inside a node's pod
