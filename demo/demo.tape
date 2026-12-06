@@ -18,7 +18,7 @@ Set FontFamily "JetBrains Mono"
 Set FontSize 17
 Set LineHeight 1.25
 Set Width 1480
-Set Height 900
+Set Height 680
 Set Padding 32
 Set TypingSpeed 40ms
 Set CursorBlink false
@@ -34,20 +34,12 @@ Sleep 600ms
 Type "# which pod-to-pod connections are actually quantum-safe?"
 Sleep 700ms
 Enter
-Type "sgctl map"
+Type "sgctl map -n payments,ml-serving,agents,ml-training"
 Sleep 400ms
 Enter
-Sleep 6s
+Sleep 7s
 
-Type "# is the client or the server the reason payments isn't PQ?"
-Sleep 600ms
-Enter
-Type "sgctl map -n payments"
-Sleep 400ms
-Enter
-Sleep 4s
-
-Type "# gate CI on it: fail if anything is below PQ"
+Type "# gate CI on it: fail if anything in the cluster is below PQ"
 Sleep 600ms
 Enter
 Type 'sgctl map -min-tier PQ > /dev/null; echo "exit $?"'

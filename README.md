@@ -107,7 +107,7 @@ ml-training/trainer        ml-training/model-registry  8443  CNSA2      MLKEM102
 Then:
 
 ```bash
-go run ./cmd/sgctl map -n payments          # one namespace
+go run ./cmd/sgctl map -n payments          # one namespace (or a comma-separated list)
 go run ./cmd/sgctl handshakes -limit 10     # individual handshakes, offered vs selected groups
 go run ./cmd/sgctl map -min-tier PQ         # exits 2 if anything is below PQ (CI gate)
 go run ./cmd/sgctl map -all                 # also show kubelet probes and UNKNOWN rows

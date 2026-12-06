@@ -30,7 +30,7 @@ func isNodeLocal(e *model.Edge) bool {
 }
 
 type viewOpts struct {
-	namespace string // only edges with source or dest in this namespace
+	namespace string // comma-separated; only edges with source or dest in one of them
 	all       bool   // include node-local and UNKNOWN edges
 }
 
@@ -44,8 +44,14 @@ type view struct {
 // hidden counts only cover edges the namespace filter kept.
 func selectEdges(in []*model.Edge, o viewOpts) view {
 	var v view
+	nsSet := map[string]bool{}
+	for _, ns := range strings.Split(o.namespace, ",") {
+		if ns = strings.TrimSpace(ns); ns != "" {
+			nsSet[ns] = true
+		}
+	}
 	for _, e := range in {
-		if o.namespace != "" && e.Source.Namespace != o.namespace && e.Dest.Namespace != o.namespace {
+		if len(nsSet) > 0 && !nsSet[e.Source.Namespace] && !nsSet[e.Dest.Namespace] {
 			continue
 		}
 		if !o.all {
