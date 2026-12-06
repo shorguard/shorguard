@@ -1,0 +1,129 @@
+name: release
+
+# Builds multi-arch (amd64, arm64) images and publishes them to ghcr.io.
+#
+#   tag vX.Y.Z   -> ghcr.io/shorguard/shorguard-agent:X.Y.Z, X.Y, latest
+#                   oci://ghcr.io/shorguard/charts/shorguard:X.Y.Z
+#                   GitHub release with sgctl binaries and checksums
+#   push main    -> ghcr.io/shorguard/shorguard-agent:main, :sha-<short>
+#   pull_request -> build both arches, push nothing
+#
+# The chart's default image tag is its appVersion, so tag releases to match
+# Chart.yaml appVersion (v0.1.0 <-> appVersion "0.1.0").
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: version
+        id: version
+        run: echo "version=$(git describe --tags --always)" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/metadata-action@v5
+        id: meta
+        with:
+          images: ghcr.io/shorguard/shorguard-agent
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=ref,event=branch
+            type=sha,enable=${{ github.ref == 'refs/heads/main' }}
+            type=ref,event=pr
+          labels: |
+            org.opencontainers.image.title=shorguard agent
+            org.opencontainers.image.description=Node agent that classifies pod TLS key exchange as PLAINTEXT, CLASSICAL, PQ or CNSA2.
+            org.opencontainers.image.licenses=Apache-2.0
+
+      - uses: docker/login-action@v3
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: agent
+          platforms: linux/amd64,linux/arm64
+          build-args: VERSION=${{ steps.version.outputs.version }}
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha,scope=agent
+          cache-to: type=gha,mode=max,scope=agent
+
+  chart:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - name: package and push
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          echo "$GH_TOKEN" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
+          helm package deploy/helm/shorguard --version "$version" --app-version "$version" -d dist
+          helm push "dist/shorguard-${version}.tgz" oci://ghcr.io/shorguard/charts
+
+  sgctl:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: build
+        run: |
+          mkdir -p dist
+          ldflags="-s -w -X github.com/shorguard/shorguard/internal/version.Version=${GITHUB_REF_NAME}"
+          for p in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
+            os="${p%/*}"; arch="${p#*/}"; ext=""
+            [ "$os" = windows ] && ext=".exe"
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags "$ldflags" \
+              -o "dist/sgctl_${GITHUB_REF_NAME}_${os}_${arch}${ext}" ./cmd/sgctl
+          done
+          (cd dist && sha256sum sgctl_* > checksums.txt)
+      - name: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || \
+            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
