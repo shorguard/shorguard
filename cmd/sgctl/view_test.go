@@ -46,6 +46,15 @@ func TestIsNodeLocal(t *testing.T) {
 	}
 }
 
+// A probe to a pod the agent could only place by pod CIDR (named by its IP,
+// no namespace) is still node-local.
+func TestIsNodeLocalUnnamedPod(t *testing.T) {
+	e := edge(node("worker-1"), model.Peer{Kind: "pod", Workload: "10.244.2.4"}, 8080, tier.Plaintext)
+	if !isNodeLocal(e) {
+		t.Error("node -> unnamed pod should be node-local")
+	}
+}
+
 func TestSelectEdges(t *testing.T) {
 	cases := []struct {
 		name                    string
