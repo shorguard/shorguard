@@ -27,12 +27,12 @@ const (
 	FindingLegacyTLS = "legacy_tls"
 	// FindingDeprecatedGroup: a pre-standard PQ group (e.g. X25519Kyber768Draft00).
 	FindingDeprecatedGroup = "deprecated_group"
-	// FindingWeakCurve: classical ECDH on a curve under 384 bits (secp256r1,
-	// x25519). NIST deprecated these in December 2026 and disallows them for
+	// FindingWeakCurve: classical ECDH on a curve under 384 bits (such as
+	// secp256r1 or x25519), in any TLS version. NIST deprecated these in December 2026 and disallows them for
 	// key establishment after 2027, ahead of P-384 and P-521. NIST does not
 	// list x25519 by name; it is included for its 128-bit strength. Hybrids
-	// with ML-KEM are not flagged. TLS 1.2 is not covered, because its curve
-	// is in the ServerKeyExchange, which the agent does not parse.
+	// with ML-KEM are not flagged. A resumed TLS 1.2 session has no key
+	// exchange, so it is not flagged either.
 	FindingWeakCurve = "weak_curve"
 	// FindingHelloRetry: the server forced a HelloRetryRequest (extra round trip).
 	FindingHelloRetry = "hello_retry"

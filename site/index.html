@@ -182,7 +182,7 @@
       <table class="findings">
         <tr><td>server_declined_pq</td><td>The client offered a PQ group and the server picked a classical one. <strong>Fix the server.</strong></td></tr>
         <tr><td>client_no_pq</td><td>The client never offered a PQ group. <strong>Fix the client.</strong></td></tr>
-        <tr><td>weak_curve</td><td>Classical key exchange on <code>secp256r1</code> or <code>x25519</code>, the curves to replace first. TLS 1.3 only.</td></tr>
+        <tr><td>weak_curve</td><td>Classical key exchange on <code>secp256r1</code> or <code>x25519</code>, the curves to replace first. TLS 1.2 included.</td></tr>
         <tr><td>mixed_tiers</td><td>The same workload pair negotiated different tiers over time: version skew, partial rollout, or a downgrade.</td></tr>
         <tr><td>legacy_tls</td><td>TLS 1.2 or older, which has no standard PQ key exchange.</td></tr>
         <tr><td>deprecated_group</td><td>A pre-standard draft group such as <code>X25519Kyber768Draft00</code>.</td></tr>

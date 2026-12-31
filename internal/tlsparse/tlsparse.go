@@ -1,10 +1,12 @@
 // Package tlsparse extracts key exchange metadata from the cleartext part of
-// a TLS handshake: ClientHello, ServerHello and HelloRetryRequest.
+// a TLS handshake: ClientHello, ServerHello, HelloRetryRequest and, for
+// TLS 1.2 and older, the curve in the ServerKeyExchange.
 //
 // It never touches encrypted records, keys or application data. In TLS 1.3
 // everything after the ServerHello is encrypted, but the negotiated key
 // exchange group is visible in the ServerHello key_share extension, which is
-// all shorguard needs.
+// all shorguard needs. In TLS 1.2 and older the server names the curve in its
+// ServerKeyExchange message, which is also sent in the clear.
 package tlsparse
 
 import (
@@ -18,6 +20,11 @@ const (
 
 	TypeClientHello uint8 = 1
 	TypeServerHello uint8 = 2
+
+	typeServerKeyExchange uint8 = 12
+	typeServerHelloDone   uint8 = 14
+
+	curveTypeNamedCurve = 3 // RFC 8422 section 5.4
 
 	VersionTLS10 uint16 = 0x0301
 	VersionTLS11 uint16 = 0x0302
@@ -136,7 +143,7 @@ type ServerHello struct {
 	Random            [32]byte
 	Version           uint16 // negotiated version (supported_versions wins over legacy_version)
 	CipherSuite       uint16
-	SelectedGroup     uint16
+	SelectedGroup     uint16 // from key_share; for TLS 1.2 and older the caller sets it from ServerCurve
 	HasKeyShare       bool
 	HelloRetryRequest bool
 }
@@ -263,6 +270,84 @@ func ParseServerHello(body []byte) (*ServerHello, error) {
 		}
 	}
 	return sh, nil
+}
+
+// UsesECDHE reports whether a TLS 1.2 (or older) server that picked this
+// cipher suite sends its ephemeral curve in a ServerKeyExchange that
+// ServerCurve can read: ECDHE_ECDSA, ECDHE_RSA and ECDH_anon suites. Static
+// RSA and static ECDH have no ServerKeyExchange, finite-field DHE has no
+// curve, and ECDHE_PSK uses a different message layout.
+func UsesECDHE(suite uint16) bool {
+	switch {
+	case suite >= 0xc006 && suite <= 0xc00a, // ECDHE_ECDSA: NULL, RC4, 3DES, AES-CBC
+		suite >= 0xc010 && suite <= 0xc019, // ECDHE_RSA and ECDH_anon: same ciphers
+		suite == 0xc023, suite == 0xc024,   // ECDHE_ECDSA AES-CBC SHA-2
+		suite == 0xc027, suite == 0xc028, // ECDHE_RSA AES-CBC SHA-2
+		suite == 0xc02b, suite == 0xc02c, // ECDHE_ECDSA AES-GCM
+		suite == 0xc02f, suite == 0xc030, // ECDHE_RSA AES-GCM
+		suite == 0xc048, suite == 0xc049, suite == 0xc04c, suite == 0xc04d, // ARIA-CBC
+		suite == 0xc05c, suite == 0xc05d, suite == 0xc060, suite == 0xc061, // ARIA-GCM
+		suite == 0xc072, suite == 0xc073, suite == 0xc076, suite == 0xc077, // Camellia-CBC
+		suite == 0xc086, suite == 0xc087, suite == 0xc08a, suite == 0xc08b, // Camellia-GCM
+		suite >= 0xc0ac && suite <= 0xc0af, // ECDHE_ECDSA AES-CCM
+		suite == 0xcca8, suite == 0xcca9:   // ChaCha20-Poly1305
+		return true
+	}
+	return false
+}
+
+// ServerCurve returns the named curve from the ServerKeyExchange in a TLS 1.2
+// (or older) server's first flight. Call it only when UsesECDHE is true for
+// the negotiated suite. stream starts at the ServerHello record.
+//
+// It returns ErrIncomplete if stream ends before the curve, and 0 with no
+// error if the flight has no named curve, which is normal for a resumed
+// session. It stops at the first record that is not a handshake record, so it
+// never looks past ChangeCipherSpec into encrypted data.
+func ServerCurve(stream []byte) (uint16, error) {
+	var hs []byte
+	for {
+		// Walk the complete messages, and the start of the last one.
+		for len(hs) >= 4 {
+			body := hs[4:]
+			switch hs[0] {
+			case typeServerHelloDone:
+				return 0, nil
+			case typeServerKeyExchange:
+				if n := int(hs[1])<<16 | int(hs[2])<<8 | int(hs[3]); n < 3 {
+					return 0, ErrMalformed
+				}
+				if len(body) >= 1 && body[0] != curveTypeNamedCurve {
+					return 0, nil
+				}
+				if len(body) >= 3 {
+					return binary.BigEndian.Uint16(body[1:3]), nil
+				}
+			}
+			_, msg, ok := completeMessage(hs)
+			if !ok {
+				break
+			}
+			hs = hs[4+len(msg):]
+		}
+
+		if len(stream) < 5 {
+			if len(stream) > 0 && stream[0] != recordTypeHandshake {
+				return 0, nil
+			}
+			return 0, ErrIncomplete
+		}
+		if stream[0] != recordTypeHandshake {
+			return 0, nil
+		}
+		recLen := int(binary.BigEndian.Uint16(stream[3:5]))
+		if recLen == 0 || recLen > maxRecordLen {
+			return 0, ErrMalformed
+		}
+		end := min(5+recLen, len(stream))
+		hs = append(hs, stream[5:end]...)
+		stream = stream[end:]
+	}
 }
 
 func parseSNI(data reader) string {

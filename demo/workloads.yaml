@@ -1,7 +1,7 @@
 # A deliberately mixed set of workloads, so the first `sgctl map` shows every tier.
 #
 #   payments/checkout     -> payments/ledger         PQ        (Go default: X25519MLKEM768)
-#   payments/checkout     -> payments/ledger-legacy  CLASSICAL (half-finished rollout behind the same Service)
+#   payments/checkout     -> payments/ledger-legacy  CLASSICAL (half-finished rollout behind the same Service, still on TLS 1.2)
 #   ml-serving/rag-api    -> ml-serving/vector-db    CLASSICAL (server only allows X25519: server_declined_pq)
 #   ml-serving/inference-gw -> ml-serving/llm-server PLAINTEXT (plain HTTP)
 #   agents/support-agent  -> agents/mcp-tools        CLASSICAL (MCP tool server pinned to P-256)
@@ -54,7 +54,7 @@ spec:
         - name: server
           image: shorguard-tlsdemo:dev
           imagePullPolicy: Never
-          args: ["-mode=server", "-listen=:8443", "-groups=X25519,P256"]
+          args: ["-mode=server", "-listen=:8443", "-groups=X25519,P256", "-max-tls=1.2"]
           ports: [{containerPort: 8443}]
 ---
 apiVersion: v1

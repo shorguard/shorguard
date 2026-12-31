@@ -106,11 +106,20 @@ func (c *recConn) Write(p []byte) (int, error) {
 // realTLS returns the bytes each side writes during a real handshake.
 func realTLS(t *testing.T, clientCurves, serverCurves []tls.CurveID) (cb, sb []byte) {
 	t.Helper()
+	return realTLSConfig(t, &tls.Config{CurvePreferences: clientCurves}, &tls.Config{CurvePreferences: serverCurves})
+}
+
+func realTLSConfig(t *testing.T, client, server *tls.Config) (cb, sb []byte) {
+	t.Helper()
+	client.InsecureSkipVerify = true // test only
+	client.ServerName = "ledger.payments.svc"
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "x"},
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
 	der, _ := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+	if server.Certificates == nil {
+		server.Certificates = []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}
+	}
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -125,7 +134,7 @@ func realTLS(t *testing.T, clientCurves, serverCurves []tls.CurveID) (cb, sb []b
 			return
 		}
 		rc := &recConn{Conn: raw}
-		s := tls.Server(rc, &tls.Config{Certificates: []tls.Certificate{cert}, CurvePreferences: serverCurves})
+		s := tls.Server(rc, server)
 		s.SetDeadline(time.Now().Add(5 * time.Second))
 		_ = s.Handshake()
 		srvRec <- rc
@@ -135,7 +144,7 @@ func realTLS(t *testing.T, clientCurves, serverCurves []tls.CurveID) (cb, sb []b
 		t.Fatal(err)
 	}
 	crc := &recConn{Conn: raw}
-	c := tls.Client(crc, &tls.Config{InsecureSkipVerify: true, ServerName: "ledger.payments.svc", CurvePreferences: clientCurves})
+	c := tls.Client(crc, client)
 	c.SetDeadline(time.Now().Add(5 * time.Second))
 	if err := c.Handshake(); err != nil {
 		t.Fatal(err)
@@ -197,6 +206,100 @@ func TestTrackerServerDeclinedPQ(t *testing.T) {
 	hs := h.got[0]
 	if hs.Tier != tier.Classical || !contains(hs.Findings, model.FindingServerDeclinedPQ) {
 		t.Errorf("tier=%s findings=%v", hs.Tier, hs.Findings)
+	}
+}
+
+func tls12(curves ...tls.CurveID) *tls.Config {
+	return &tls.Config{MaxVersion: tls.VersionTLS12, CurvePreferences: curves}
+}
+
+func TestTrackerTLS12Curve(t *testing.T) {
+	for _, c := range []struct {
+		curve tls.CurveID
+		group string
+		weak  bool
+	}{{tls.X25519, "x25519", true}, {tls.CurveP256, "secp256r1", true}, {tls.CurveP384, "secp384r1", false}} {
+		// The client offers TLS 1.3 and PQ; the server is stuck on 1.2.
+		cb, sb := realTLSConfig(t, &tls.Config{}, tls12(c.curve))
+		h := newHarness(t)
+		h.open()
+		for _, p := range split(clientAP, serverAP, &h.cSeq, cb, 1400) {
+			h.feed(p)
+		}
+		sPkts := split(serverAP, clientAP, &h.sSeq, sb, 100)
+		for i := len(sPkts) - 1; i >= 0; i-- { // reordered
+			h.feed(sPkts[i])
+		}
+		if len(h.got) != 1 {
+			t.Fatalf("%s: got %d handshakes, want 1", c.group, len(h.got))
+		}
+		hs := h.got[0]
+		if hs.Tier != tier.Classical || hs.TLSVersion != "TLS1.2" || hs.SelectedGroup != c.group ||
+			!contains(hs.Findings, model.FindingLegacyTLS) ||
+			!contains(hs.Findings, model.FindingServerDeclinedPQ) ||
+			contains(hs.Findings, model.FindingWeakCurve) != c.weak {
+			t.Errorf("%s: got %+v", c.group, hs)
+		}
+		if h.tr.Flows() != 0 {
+			t.Errorf("%s: flow not released", c.group)
+		}
+	}
+}
+
+// A TLS 1.2 connection whose curve is never seen is still recorded, once.
+func TestTrackerTLS12CurveMissing(t *testing.T) {
+	cb, sb := realTLSConfig(t, tls12(), tls12())
+	helloLen := 5 + int(sb[3])<<8 + int(sb[4])
+	for name, end := range map[string]func(h *harness){
+		"fin":     func(h *harness) { h.feed(ipv4TCP(serverAP, clientAP, h.sSeq, flagACK|flagFIN, nil)) },
+		"rst":     func(h *harness) { h.feed(ipv4TCP(clientAP, serverAP, h.cSeq, flagRST, nil)) },
+		"timeout": func(h *harness) { h.tr.Tick(h.now.Add(curveWait + time.Second)) },
+		"port reuse": func(h *harness) {
+			h.feed(ipv4TCP(clientAP, serverAP, h.cSeq+5000, flagSYN, nil))
+			h.feed(ipv4TCP(clientAP, serverAP, h.cSeq+5001, flagRST, nil))
+		},
+	} {
+		h := newHarness(t)
+		h.open()
+		for _, p := range split(clientAP, serverAP, &h.cSeq, cb, 1400) {
+			h.feed(p)
+		}
+		h.feed(split(serverAP, clientAP, &h.sSeq, sb[:helloLen], 1400)[0])
+		if len(h.got) != 0 {
+			t.Fatalf("%s: emitted before the curve", name)
+		}
+		seen := h.now
+		end(h)
+		if len(h.got) != 1 {
+			t.Fatalf("%s: got %d handshakes, want 1", name, len(h.got))
+		}
+		hs := h.got[0]
+		if hs.SelectedGroup != "" || hs.Tier != tier.Classical || !hs.Time.Equal(seen) ||
+			!contains(hs.Findings, model.FindingLegacyTLS) || contains(hs.Findings, model.FindingWeakCurve) {
+			t.Errorf("%s: got %+v", name, hs)
+		}
+		if h.tr.Flows() != 0 {
+			t.Errorf("%s: flow not released", name)
+		}
+	}
+}
+
+// Resumed sessions skip the key exchange, so there is no curve to report.
+func TestTrackerTLS12Resumed(t *testing.T) {
+	client, server := tls12(), tls12()
+	client.ClientSessionCache = tls.NewLRUClientSessionCache(1)
+	realTLSConfig(t, client, server)
+	cb, sb := realTLSConfig(t, client, server)
+	h := newHarness(t)
+	h.open()
+	for _, p := range split(clientAP, serverAP, &h.cSeq, cb, 1400) {
+		h.feed(p)
+	}
+	for _, p := range split(serverAP, clientAP, &h.sSeq, sb, 1400) {
+		h.feed(p)
+	}
+	if len(h.got) != 1 || h.got[0].SelectedGroup != "" || contains(h.got[0].Findings, model.FindingWeakCurve) {
+		t.Fatalf("got %+v", h.got)
 	}
 }
 
@@ -348,6 +451,9 @@ func TestClassifyWeakCurve(t *testing.T) {
 		{0x0100, tlsparse.VersionTLS13, tier.Classical, false}, // ffdhe2048
 		{0x11eb, tlsparse.VersionTLS13, tier.PQ, false},        // SecP256r1MLKEM768
 		{0x11ec, tlsparse.VersionTLS13, tier.PQ, false},        // X25519MLKEM768
+		{0x0017, tlsparse.VersionTLS12, tier.Classical, true},  // secp256r1
+		{0x0018, tlsparse.VersionTLS12, tier.Classical, false}, // secp384r1
+		{0x001a, tlsparse.VersionTLS12, tier.Classical, true},  // brainpoolP256r1
 		{0, tlsparse.VersionTLS12, tier.Classical, false},      // curve not observed
 	}
 	for _, c := range cases {
