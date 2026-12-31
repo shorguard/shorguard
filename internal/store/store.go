@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -96,6 +95,7 @@ func (s *Store) Edges() []*model.Edge {
 		c := *e
 		c.ByTier = cloneMap(e.ByTier)
 		c.ByGroup = cloneMap(e.ByGroup)
+		c.ByVersion = cloneMap(e.ByVersion)
 		c.Findings = cloneMap(e.Findings)
 		out = append(out, &c)
 	}
@@ -192,19 +192,10 @@ func (s *Store) WriteMetrics(w io.Writer) {
 	}
 }
 
-// groupTier recovers the tier for a group label. Plaintext protocols and
-// TLS version labels (TLS 1.2 without an observed curve) map to fixed tiers.
+// groupTier recovers the tier for a group label.
 func groupTier(e *model.Edge, g string) tier.Tier {
-	switch {
-	case g == model.ProtoHTTP || g == model.ProtoH2C || g == model.ProtoPGPlain:
-		return tier.Plaintext
-	case g == model.ProtoUnknown || g == model.ProtoTLS:
-		return tier.Unknown
-	case strings.HasPrefix(g, "TLS1."):
-		return tier.Classical
-	}
-	if gr, ok := tier.ByName(g); ok {
-		return gr.Tier
+	if t, ok := model.GroupTier(g); ok {
+		return t
 	}
 	return e.Worst
 }

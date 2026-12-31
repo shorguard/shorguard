@@ -272,32 +272,19 @@ func mergeCredentials(in []*credential) []*credential {
 	return out
 }
 
-func cmdCreds(args []string) error {
-	fs := flag.NewFlagSet("creds", flag.ExitOnError)
-	var src source
-	fs.StringVar(&src.kubeCtx, "context", "", "kubectl context")
-	fs.StringVar(&src.output, "o", "table", "output format: table or json")
-	ns := fs.String("n", "", "namespaces to scan (comma-separated, default all)")
-	secrets := fs.Bool("secrets", false, "also read the certificates in kubernetes.io/tls Secrets")
-	minTierFlag := fs.String("min-tier", "", "fail (exit 2) if any credential is below this tier")
-	fs.Parse(args)
+// scanMisses counts what a credential scan could not read.
+type scanMisses struct {
+	sources int // kinds of object, per namespace scope
+	certs   int // certificates that did not parse
+}
 
-	var minTier tier.Tier
-	if *minTierFlag != "" {
-		t, err := parseTier(*minTierFlag)
-		if err != nil {
-			return err
-		}
-		if t == tier.Plaintext {
-			return fmt.Errorf("invalid -min-tier %q for creds: want CLASSICAL, PQ or CNSA2", *minTierFlag)
-		}
-		minTier = t
-	}
-
+// scanCreds reads the credentials in the given comma-separated namespaces, or
+// in all of them, and warns on stderr about anything it could not read.
+func (s *source) scanCreds(ns string, secrets bool) (creds []*credential, missed scanMisses) {
 	scopes := [][]string{{"--all-namespaces"}}
-	if *ns != "" {
+	if ns != "" {
 		scopes = nil
-		for _, n := range strings.Split(*ns, ",") {
+		for _, n := range strings.Split(ns, ",") {
 			if n = strings.TrimSpace(n); n != "" {
 				scopes = append(scopes, []string{"-n", n})
 			}
@@ -305,20 +292,19 @@ func cmdCreds(args []string) error {
 	}
 
 	var all []*credential
-	bad, failed := 0, 0
 	add := func(what string, cs []*credential, n int, err error) {
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "warning: could not read %s: %v\n", what, err)
-			failed++
+			missed.sources++
 			return
 		}
 		all = append(all, cs...)
-		bad += n
+		missed.certs += n
 	}
 	certManager := true
 	for _, scope := range scopes {
 		get := func(args ...string) ([]byte, error) {
-			out, err := src.kubectl(append(append([]string{"get"}, args...), scope...)...)
+			out, err := s.kubectl(append(append([]string{"get"}, args...), scope...)...)
 			if err != nil {
 				return nil, errors.New(strings.ReplaceAll(err.Error(), secretTemplate, "..."))
 			}
@@ -352,7 +338,7 @@ func cmdCreds(args []string) error {
 			add("ConfigMaps", cs, n, err)
 		}
 
-		if *secrets {
+		if secrets {
 			body, err := get("secrets", "--field-selector", "type=kubernetes.io/tls", "-o", "go-template="+secretTemplate)
 			if err != nil {
 				add("Secrets", nil, 0, err)
@@ -362,11 +348,36 @@ func cmdCreds(args []string) error {
 			}
 		}
 	}
-	if bad > 0 {
-		fmt.Fprintf(os.Stderr, "warning: skipped %d certificate(s) that could not be parsed\n", bad)
+	if missed.certs > 0 {
+		fmt.Fprintf(os.Stderr, "warning: skipped %d certificate(s) that could not be parsed\n", missed.certs)
 	}
 
-	creds := mergeCredentials(all)
+	return mergeCredentials(all), missed
+}
+
+func cmdCreds(args []string) error {
+	fs := flag.NewFlagSet("creds", flag.ExitOnError)
+	var src source
+	fs.StringVar(&src.kubeCtx, "context", "", "kubectl context")
+	fs.StringVar(&src.output, "o", "table", "output format: table or json")
+	ns := fs.String("n", "", "namespaces to scan (comma-separated, default all)")
+	secrets := fs.Bool("secrets", false, "also read the certificates in kubernetes.io/tls Secrets")
+	minTierFlag := fs.String("min-tier", "", "fail (exit 2) if any credential is below this tier")
+	fs.Parse(args)
+
+	var minTier tier.Tier
+	if *minTierFlag != "" {
+		t, err := parseTier(*minTierFlag)
+		if err != nil {
+			return err
+		}
+		if t == tier.Plaintext {
+			return fmt.Errorf("invalid -min-tier %q for creds: want CLASSICAL, PQ or CNSA2", *minTierFlag)
+		}
+		minTier = t
+	}
+
+	creds, missed := src.scanCreds(*ns, *secrets)
 	if src.output == "json" {
 		if creds == nil {
 			creds = []*credential{}
@@ -392,11 +403,11 @@ func cmdCreds(args []string) error {
 			return exitError(2)
 		}
 		// Do not pass the gate on a scan that missed something.
-		if failed > 0 || bad > 0 {
+		if missed.sources > 0 || missed.certs > 0 {
 			return fmt.Errorf("the scan is incomplete, so -min-tier cannot pass")
 		}
 	}
-	if failed > 0 && len(creds) == 0 {
+	if missed.sources > 0 && len(creds) == 0 {
 		return fmt.Errorf("nothing could be read")
 	}
 	return nil

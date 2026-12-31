@@ -242,4 +242,32 @@ echo "  ok"
 "$SGCTL" creds -secrets | sed 's/^/  /'
 
 echo
+echo "==> asserting sgctl cbom"
+CBOM="$(mktemp -d)/cbom.json"
+"$SGCTL" cbom -secrets -name e2e >"$CBOM" || creds_fail "sgctl cbom failed"
+if command -v cyclonedx >/dev/null; then
+  cyclonedx validate --input-file "$CBOM" --input-format json --input-version v1_6 --fail-on-errors \
+    || { echo "FAIL: the CBOM does not match the CycloneDX 1.6 schema" >&2; exit 1; }
+elif [[ -n "${CI:-}" ]]; then
+  echo "FAIL: cyclonedx is not installed, so the CBOM was not validated" >&2
+  exit 1
+else
+  echo "  skipped  schema validation (install cyclonedx-cli as \"cyclonedx\" to run it)"
+fi
+cbom_has() {
+  jq -e "$2" "$CBOM" >/dev/null || { echo "FAIL: CBOM: $1" >&2; jq -c '.components[] | {"bom-ref", properties}' "$CBOM" >&2; exit 1; }
+  echo "  ok       $1"
+}
+cbom_has "TLS 1.3 connection linked to its hybrid group" 'any(.components[]; ."bom-ref" == "tls:pod:payments/checkout>pod:payments/ledger:8443"
+  and .cryptoProperties.protocolProperties == {type: "tls", version: "1.3", cryptoRefArray: ["algorithm:X25519MLKEM768"]})'
+cbom_has "TLS 1.2 connection has its version" 'any(.components[]; ."bom-ref" == "tls:pod:payments/checkout>pod:payments/ledger-legacy:8443"
+  and .cryptoProperties.protocolProperties.version == "1.2")'
+cbom_has "plaintext is recorded on the server" 'any(.components[]; ."bom-ref" == "pod:ml-serving/llm-server"
+  and any(.properties[]; .name == "shorguard:plaintext-from" and (.value | startswith("ml-serving/inference-gw 8080 http "))))'
+cbom_has "certificate from a Secret" 'any(.components[]; .cryptoProperties.assetType == "certificate"
+  and .cryptoProperties.certificateProperties.signatureAlgorithmRef != null
+  and any(.evidence.occurrences[]; .location == "Secret creds/pq"))'
+if grep -qE "PRIVATE-KEY-MARKER|$(printf PRIVATE-KEY-MARKER | base64)" "$CBOM"; then creds_fail "private key in the CBOM"; fi
+
+echo
 echo "PASS"

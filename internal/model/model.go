@@ -2,6 +2,7 @@
 package model
 
 import (
+	"strings"
 	"time"
 
 	"github.com/shorguard/shorguard/internal/tier"
@@ -83,17 +84,19 @@ type Peer struct {
 
 // Edge aggregates handshakes between two workloads on one server port.
 type Edge struct {
-	Source   Peer              `json:"source"`
-	Dest     Peer              `json:"dest"`
-	Port     uint16            `json:"port"`
-	Count    int               `json:"count"`
-	ByTier   map[tier.Tier]int `json:"byTier"`
-	ByGroup  map[string]int    `json:"byGroup"`
-	Findings map[string]int    `json:"findings,omitempty"`
-	Worst    tier.Tier         `json:"worstTier"`
-	Last     tier.Tier         `json:"lastTier"`
-	LastSeen time.Time         `json:"lastSeen"`
-	SNI      string            `json:"sni,omitempty"`
+	Source  Peer              `json:"source"`
+	Dest    Peer              `json:"dest"`
+	Port    uint16            `json:"port"`
+	Count   int               `json:"count"`
+	ByTier  map[tier.Tier]int `json:"byTier"`
+	ByGroup map[string]int    `json:"byGroup"`
+	// ByVersion counts TLS connections by negotiated version, such as TLS1.3.
+	ByVersion map[string]int `json:"byVersion,omitempty"`
+	Findings  map[string]int `json:"findings,omitempty"`
+	Worst     tier.Tier      `json:"worstTier"`
+	Last      tier.Tier      `json:"lastTier"`
+	LastSeen  time.Time      `json:"lastSeen"`
+	SNI       string         `json:"sni,omitempty"`
 }
 
 // Merge folds o into e. Both must describe the same source, dest and port.
@@ -110,6 +113,12 @@ func (e *Edge) Merge(o *Edge) {
 	}
 	for k, v := range o.ByGroup {
 		e.ByGroup[k] += v
+	}
+	for k, v := range o.ByVersion {
+		if e.ByVersion == nil {
+			e.ByVersion = map[string]int{}
+		}
+		e.ByVersion[k] += v
 	}
 	for k, v := range o.Findings {
 		if e.Findings == nil {
@@ -139,15 +148,20 @@ func (e *Edge) markMixed() {
 
 // AddHandshake folds a single handshake into the edge.
 func (e *Edge) AddHandshake(h *Handshake) {
+	var byVersion map[string]int
+	if h.TLSVersion != "" {
+		byVersion = map[string]int{h.TLSVersion: 1}
+	}
 	e.Merge(&Edge{
-		Count:    1,
-		ByTier:   map[tier.Tier]int{h.Tier: 1},
-		ByGroup:  map[string]int{groupOrProto(h): 1},
-		Findings: findingsMap(h.Findings),
-		Worst:    h.Tier,
-		Last:     h.Tier,
-		LastSeen: h.Time,
-		SNI:      h.SNI,
+		Count:     1,
+		ByTier:    map[tier.Tier]int{h.Tier: 1},
+		ByGroup:   map[string]int{groupOrProto(h): 1},
+		ByVersion: byVersion,
+		Findings:  findingsMap(h.Findings),
+		Worst:     h.Tier,
+		Last:      h.Tier,
+		LastSeen:  h.Time,
+		SNI:       h.SNI,
 	})
 }
 
@@ -159,6 +173,22 @@ func groupOrProto(h *Handshake) string {
 		return h.TLSVersion
 	}
 	return h.Protocol
+}
+
+// GroupTier returns the tier of a ByGroup label. Labels that are not a key
+// exchange group are a TLS version (no group was observed) or a protocol.
+// It reports false for a group it does not know.
+func GroupTier(label string) (tier.Tier, bool) {
+	switch {
+	case label == ProtoHTTP || label == ProtoH2C || label == ProtoPGPlain:
+		return tier.Plaintext, true
+	case label == ProtoUnknown || label == ProtoTLS:
+		return tier.Unknown, true
+	case strings.HasPrefix(label, "TLS1."):
+		return tier.Classical, true
+	}
+	g, ok := tier.ByName(label)
+	return g.Tier, ok
 }
 
 func findingsMap(fs []string) map[string]int {
