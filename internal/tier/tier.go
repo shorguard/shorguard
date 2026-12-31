@@ -59,16 +59,17 @@ type Group struct {
 	Name       string
 	Tier       Tier
 	Deprecated bool   // pre-standard or otherwise discouraged
+	WeakCurve  bool   // classical ECDH on a curve under 384 bits, see FindingWeakCurve
 	Note       string // optional human-readable caveat
 }
 
 // Code points from the IANA TLS Supported Groups registry and
-// draft-ietf-tls-mlkem / draft-ietf-tls-ecdhe-mlkem.
+// RFC 10024 (hybrids) / draft-ietf-tls-mlkem.
 var groups = map[uint16]Group{
-	0x0017: {ID: 0x0017, Name: "secp256r1", Tier: Classical},
+	0x0017: {ID: 0x0017, Name: "secp256r1", Tier: Classical, WeakCurve: true},
 	0x0018: {ID: 0x0018, Name: "secp384r1", Tier: Classical},
 	0x0019: {ID: 0x0019, Name: "secp521r1", Tier: Classical},
-	0x001d: {ID: 0x001d, Name: "x25519", Tier: Classical},
+	0x001d: {ID: 0x001d, Name: "x25519", Tier: Classical, WeakCurve: true},
 	0x001e: {ID: 0x001e, Name: "x448", Tier: Classical},
 	0x0100: {ID: 0x0100, Name: "ffdhe2048", Tier: Classical},
 	0x0101: {ID: 0x0101, Name: "ffdhe3072", Tier: Classical},

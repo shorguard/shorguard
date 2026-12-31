@@ -17,7 +17,7 @@ Set Shell "bash"
 Set FontFamily "JetBrains Mono"
 Set FontSize 17
 Set LineHeight 1.25
-Set Width 1480
+Set Width 1600
 Set Height 540
 Set Padding 32
 Set TypingSpeed 40ms
