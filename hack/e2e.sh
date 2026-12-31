@@ -20,10 +20,10 @@ SGCTL=bin/sgctl
 # src dst expected-worst-tier [required findings...]
 CHECKS=(
   "payments/checkout      payments/ledger           PQ"
-  "payments/checkout      payments/ledger-legacy    CLASSICAL  server_declined_pq"
-  "ml-serving/rag-api     ml-serving/vector-db      CLASSICAL  server_declined_pq"
+  "payments/checkout      payments/ledger-legacy    CLASSICAL  server_declined_pq weak_curve"
+  "ml-serving/rag-api     ml-serving/vector-db      CLASSICAL  server_declined_pq weak_curve"
   "ml-serving/inference-gw ml-serving/llm-server    PLAINTEXT  plaintext"
-  "agents/support-agent   agents/mcp-tools          CLASSICAL  server_declined_pq hello_retry"
+  "agents/support-agent   agents/mcp-tools          CLASSICAL  server_declined_pq hello_retry weak_curve"
   "ml-training/trainer    ml-training/model-registry CNSA2"
 )
 

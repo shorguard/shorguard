@@ -18,6 +18,7 @@ import (
 
 	"github.com/shorguard/shorguard/internal/model"
 	"github.com/shorguard/shorguard/internal/tier"
+	"github.com/shorguard/shorguard/internal/tlsparse"
 )
 
 var (
@@ -329,5 +330,33 @@ func TestTrackerCNSA2MLKEM1024AcrossSegments(t *testing.T) {
 	}
 	if hs := h.got[0]; hs.Tier != tier.CNSA2 || hs.SelectedGroup != "MLKEM1024" {
 		t.Errorf("tier=%s group=%s", hs.Tier, hs.SelectedGroup)
+	}
+}
+
+func TestClassifyWeakCurve(t *testing.T) {
+	cases := []struct {
+		group   uint16
+		version uint16
+		tier    tier.Tier
+		weak    bool
+	}{
+		{0x0017, tlsparse.VersionTLS13, tier.Classical, true},  // secp256r1
+		{0x001d, tlsparse.VersionTLS13, tier.Classical, true},  // x25519
+		{0x0018, tlsparse.VersionTLS13, tier.Classical, false}, // secp384r1
+		{0x0019, tlsparse.VersionTLS13, tier.Classical, false}, // secp521r1
+		{0x001e, tlsparse.VersionTLS13, tier.Classical, false}, // x448
+		{0x0100, tlsparse.VersionTLS13, tier.Classical, false}, // ffdhe2048
+		{0x11eb, tlsparse.VersionTLS13, tier.PQ, false},        // SecP256r1MLKEM768
+		{0x11ec, tlsparse.VersionTLS13, tier.PQ, false},        // X25519MLKEM768
+		{0, tlsparse.VersionTLS12, tier.Classical, false},      // curve not observed
+	}
+	for _, c := range cases {
+		h := &model.Handshake{Protocol: model.ProtoTLS}
+		Classify(h, &tlsparse.ClientHello{SupportedGroups: []uint16{c.group}},
+			&tlsparse.ServerHello{Version: c.version, SelectedGroup: c.group})
+		if h.Tier != c.tier || contains(h.Findings, model.FindingWeakCurve) != c.weak {
+			t.Errorf("group 0x%04x version 0x%04x: tier=%s findings=%v, want tier=%s weak=%v",
+				c.group, c.version, h.Tier, h.Findings, c.tier, c.weak)
+		}
 	}
 }

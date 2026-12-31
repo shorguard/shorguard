@@ -353,6 +353,9 @@ func Classify(h *model.Handshake, ch *tlsparse.ClientHello, sh *tlsparse.ServerH
 	if g.Deprecated {
 		h.Findings = append(h.Findings, model.FindingDeprecatedGroup)
 	}
+	if g.WeakCurve {
+		h.Findings = append(h.Findings, model.FindingWeakCurve)
+	}
 	switch {
 	case !offeredPQ:
 		h.Findings = append(h.Findings, model.FindingClientNoPQ)

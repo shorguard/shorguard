@@ -28,6 +28,17 @@ The advisory lays out a three-step process:
 
 It also calls for tracking and reporting quantum-vulnerable systems and verifying vendor PQC readiness.
 
+The technical advisory behind it asks for the kind of check shorguard does: "Deploy live traffic detection tuned to identify weak, legacy cryptography still in use."
+
+On December 30, 2026, ODNI, ONCD, NSA, CISA and NIST [followed up](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4687735/usg-follow-up-joint-statement-on-post-quantum-cryptography/) with a list of what to move first. It includes elliptic curves other than P-384 and P-521, such as P-256. NIST [moved its deadlines up](https://csrc.nist.gov/projects/crypto-transitions/timelines) the same day. For key establishment:
+
+| Key exchange | Deprecated | Disallowed |
+|---|---|---|
+| ECDH on curves under 384 bits, such as P-256 | now | after 2027 |
+| ECDH on P-384 and P-521 | after 2028 | after 2032 |
+
+NIST still allows these curves as one half of a hybrid with ML-KEM, such as `SecP256r1MLKEM768`. The dates bind US federal systems, and NIST says it will keep updating the page, so check it before you plan around them.
+
 Kubernetes has no native way to do any of this. shorguard automates steps 1 and 2 for containerized infrastructure, and gives you the evidence for step 3.
 
 ## The problem
@@ -78,6 +89,7 @@ Whether a *hybrid* containing ML-KEM-1024 satisfies a given CNSA 2.0 program is 
 | `legacy_tls` | TLS 1.2 or older |
 | `mixed_tiers` | The same workload pair negotiated different tiers over time (version skew, partial rollout, downgrade) |
 | `deprecated_group` | Pre-standard PQ draft group such as `X25519Kyber768Draft00` |
+| `weak_curve` | Classical key exchange on a curve under 384 bits (`secp256r1`, `x25519`), which hits NIST's deadline first. NIST doesn't list `x25519` by name; shorguard includes it because its strength matches P-256. TLS 1.3 only |
 | `hello_retry` | Server forced a HelloRetryRequest (extra round trip) |
 | `plaintext` | No TLS |
 
@@ -95,9 +107,9 @@ This creates a 3-node kind cluster, installs the agent with Helm, deploys a deli
 ```
 SOURCE                     DEST                        PORT  TIER       GROUP           COUNT  NOTES
 ml-serving/inference-gw    ml-serving/llm-server       8080  PLAINTEXT  http            10     plaintext
-agents/support-agent       agents/mcp-tools            8443  CLASSICAL  secp256r1       6      hello_retry,server_declined_pq
-ml-serving/rag-api         ml-serving/vector-db        6333  CLASSICAL  x25519          8      server_declined_pq
-payments/checkout          payments/ledger-legacy      8443  CLASSICAL  x25519          5      server_declined_pq
+agents/support-agent       agents/mcp-tools            8443  CLASSICAL  secp256r1       6      hello_retry,server_declined_pq,weak_curve
+ml-serving/rag-api         ml-serving/vector-db        6333  CLASSICAL  x25519          8      server_declined_pq,weak_curve
+payments/checkout          payments/ledger-legacy      8443  CLASSICAL  x25519          5      server_declined_pq,weak_curve
 payments/checkout          payments/ledger             8443  PQ         X25519MLKEM768  5
 ml-training/trainer        ml-training/model-registry  8443  CNSA2      MLKEM1024       6
 
@@ -254,6 +266,7 @@ spec:
 
 - Only connections opened **after** the agent starts are observed.
 - TLS on non-TCP transports (QUIC) and TLS inside STARTTLS-style protocols other than Postgres are reported as `UNKNOWN`.
+- `weak_curve` covers TLS 1.3 only. The agent does not read the curve of a TLS 1.2 handshake, so those show as `legacy_tls`.
 - IPv6 packets with extension headers are skipped.
 - The resolver polls the API server every 15s. A handshake with an unknown IP inside a pod CIDR (usually a pod newer than the last poll) is held for up to 30s while the resolver refreshes every 2s, so it gets recorded by name. A pod that comes and goes within that window shows under its IP.
 - Packet capture is userspace; very high-throughput nodes will want the planned eBPF path.
@@ -269,8 +282,11 @@ Apache-2.0
 ## References
 
 - NSA, "NSA Advises Immediate Transition to Post-Quantum Cryptography to Protect Nation" (Dec 2, 2026)
+- NSA, ["Immediate Actions to Push Toward Post-Quantum"](https://www.aha.org/system/files/media/file/2026/12/national-security-agency-cybersecurity-advisory-immediate-actions-to-push-toward-post-quantum-december-2026.pdf) (advisory PP-26-4956, December 2026)
+- ODNI, ONCD, NSA, CISA and NIST, ["USG Follow-Up Joint Statement on Post-Quantum Cryptography"](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4687735/usg-follow-up-joint-statement-on-post-quantum-cryptography/) (Dec 30, 2026)
+- NIST, [Cryptographic transition timelines](https://csrc.nist.gov/projects/crypto-transitions/timelines) (updated Dec 30, 2026; supersedes the dates in SP 800-131A and IR 8547)
 - NSA, Commercial National Security Algorithm Suite 2.0 (CNSA 2.0)
 - NIST FIPS 203 (ML-KEM), FIPS 204 (ML-DSA), FIPS 205 (SLH-DSA)
-- IETF draft-ietf-tls-mlkem and draft-ietf-tls-ecdhe-mlkem
+- IETF [RFC 10024](https://datatracker.ietf.org/doc/rfc10024/) (hybrid ML-KEM key agreement for TLS 1.3) and draft-ietf-tls-mlkem
 - Kubernetes blog, "Post-Quantum Cryptography in Kubernetes" (July 2025)
 - CycloneDX CBOM specification
