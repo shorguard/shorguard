@@ -17,6 +17,7 @@ const (
 	maxStreamBuf  = 64 << 10 // stop buffering a direction after 64 KiB
 	maxPending    = 64       // out-of-order segments held per direction
 	flowIdleLimit = 30 * time.Second
+	curveWait     = 5 * time.Second // how long to wait for a TLS 1.2 curve after the ServerHello
 )
 
 var pgSSLRequest = []byte{0x00, 0x00, 0x00, 0x08, 0x04, 0xd2, 0x16, 0x2f}
@@ -107,6 +108,8 @@ type flow struct {
 	proto     string
 	pgSSL     bool
 	ch        *tlsparse.ClientHello
+	sh        *tlsparse.ServerHello // set while waiting for the TLS 1.2 curve
+	shAt      time.Time
 	done      bool
 }
 
@@ -151,6 +154,10 @@ func (t *Tracker) Handle(ifindex int, seg Segment, now time.Time) {
 		if f, ok := t.flows[fwd]; ok && f.clientISN == seg.Seq {
 			return // duplicate SYN (retransmit or loopback double capture)
 		}
+		if old, ok := t.flows[fwd]; ok { // port reused
+			t.flush(old)
+			delete(t.flows, fwd)
+		}
 		if len(t.flows) >= t.maxFlows {
 			return
 		}
@@ -185,15 +192,25 @@ func (t *Tracker) Handle(ifindex int, seg Segment, now time.Time) {
 		t.inspect(f, now)
 	}
 	if f.done || seg.fin() {
+		t.flush(f)
 		delete(t.flows, f.key)
 	}
 }
 
 func (t *Tracker) gc(now time.Time) {
 	for k, f := range t.flows {
-		if f.done || now.Sub(f.lastSeen) > flowIdleLimit {
+		if f.done || now.Sub(f.lastSeen) > flowIdleLimit || (f.sh != nil && now.Sub(f.shAt) > curveWait) {
+			t.flush(f)
 			delete(t.flows, k)
 		}
+	}
+}
+
+// flush emits a TLS 1.2 handshake that is still waiting for its curve, so a
+// connection is recorded even if the curve never shows up.
+func (t *Tracker) flush(f *flow) {
+	if !f.done && f.sh != nil {
+		t.finish(f, model.ProtoTLS, f.ch, f.sh, f.shAt)
 	}
 }
 
@@ -264,20 +281,33 @@ func (t *Tracker) inspect(f *flow, now time.Time) {
 		}
 		f.ch = ch
 	}
-	typ, body, err := tlsparse.ReadHandshake(f.s2c.data())
-	if err == tlsparse.ErrIncomplete {
+	if f.sh == nil {
+		typ, body, err := tlsparse.ReadHandshake(f.s2c.data())
+		if err == tlsparse.ErrIncomplete {
+			return
+		}
+		if err != nil || typ != tlsparse.TypeServerHello {
+			f.done = true
+			return
+		}
+		sh, err := tlsparse.ParseServerHello(body)
+		if err != nil {
+			f.done = true
+			return
+		}
+		if sh.Version >= tlsparse.VersionTLS13 || !tlsparse.UsesECDHE(sh.CipherSuite) {
+			t.finish(f, model.ProtoTLS, f.ch, sh, now)
+			return
+		}
+		f.sh, f.shAt = sh, now
+	}
+	// TLS 1.2 and older: the curve follows the certificate, a few segments later.
+	group, err := tlsparse.ServerCurve(f.s2c.data())
+	if err == tlsparse.ErrIncomplete && len(f.s2c.buf) < maxStreamBuf {
 		return
 	}
-	if err != nil || typ != tlsparse.TypeServerHello {
-		f.done = true
-		return
-	}
-	sh, err := tlsparse.ParseServerHello(body)
-	if err != nil {
-		f.done = true
-		return
-	}
-	t.finish(f, model.ProtoTLS, f.ch, sh, now)
+	f.sh.SelectedGroup = group
+	t.flush(f)
 }
 
 func (t *Tracker) finish(f *flow, proto string, ch *tlsparse.ClientHello, sh *tlsparse.ServerHello, now time.Time) {
@@ -341,6 +371,13 @@ func Classify(h *model.Handshake, ch *tlsparse.ClientHello, sh *tlsparse.ServerH
 	if sh.Version < tlsparse.VersionTLS13 {
 		h.Tier = tier.Classical
 		h.Findings = append(h.Findings, model.FindingLegacyTLS)
+		if sh.SelectedGroup != 0 { // 0: no ECDHE, a resumed session, or not observed
+			g := tier.Lookup(sh.SelectedGroup)
+			h.SelectedGroup = g.Name
+			if g.WeakCurve {
+				h.Findings = append(h.Findings, model.FindingWeakCurve)
+			}
+		}
 		if offeredPQ && ch.MaxVersion() >= tlsparse.VersionTLS13 {
 			h.Findings = append(h.Findings, model.FindingServerDeclinedPQ)
 		}

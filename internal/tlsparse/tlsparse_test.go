@@ -10,6 +10,8 @@ import (
 	"crypto/x509/pkix"
 	"math/big"
 	"net"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -170,6 +172,89 @@ func TestRealHandshakes(t *testing.T) {
 	}
 }
 
+func TestServerCurveTLS12(t *testing.T) {
+	for want, curve := range map[uint16]tls.CurveID{0x001d: tls.X25519, 0x0017: tls.CurveP256, 0x0018: tls.CurveP384} {
+		cfg := func() *tls.Config {
+			return &tls.Config{MaxVersion: tls.VersionTLS12, CurvePreferences: []tls.CurveID{curve}}
+		}
+		cb, sb := handshake(t, cfg(), cfg())
+		_, sh := parseBoth(t, cb, sb)
+		if !UsesECDHE(sh.CipherSuite) {
+			t.Fatalf("UsesECDHE(0x%04x) = false", sh.CipherSuite)
+		}
+		if g, err := ServerCurve(sb); err != nil || g != want {
+			t.Errorf("ServerCurve = 0x%04x, %v, want 0x%04x", g, err, want)
+		}
+		// Every prefix is either incomplete or already has the right answer.
+		seen := false
+		for n := range sb {
+			g, err := ServerCurve(sb[:n])
+			if err == nil && g == want {
+				seen = true
+			} else if seen || err != ErrIncomplete {
+				t.Fatalf("prefix %d: 0x%04x, %v", n, g, err)
+			}
+		}
+
+		// The answer does not depend on how the flight is cut into records.
+		var msgs, frag []byte
+		for s := sb; len(s) >= 5 && s[0] == recordTypeHandshake; {
+			n := int(s[3])<<8 | int(s[4])
+			msgs = append(msgs, s[5:5+n]...)
+			s = s[5+n:]
+			if len(s) == 0 || s[0] != recordTypeHandshake {
+				break
+			}
+		}
+		for len(msgs) > 0 {
+			n := min(7, len(msgs))
+			frag = append(append(frag, recordTypeHandshake, 3, 3, 0, byte(n)), msgs[:n]...)
+			msgs = msgs[n:]
+		}
+		if g, err := ServerCurve(frag); err != nil || g != want {
+			t.Errorf("fragmented: ServerCurve = 0x%04x, %v, want 0x%04x", g, err, want)
+		}
+	}
+}
+
+func TestServerCurveNone(t *testing.T) {
+	rec := func(typ byte, body ...byte) []byte {
+		return append([]byte{typ, 3, 3, 0, byte(len(body))}, body...)
+	}
+	hello := slices.Clip(rec(22, TypeServerHello, 0, 0, 0))
+	cases := map[string]struct {
+		in  []byte
+		err error
+	}{
+		"resumed":        {append(hello, rec(20, 1)...), nil},
+		"alert":          {append(hello, rec(21, 2, 40)...), nil},
+		"hello done":     {append(hello, rec(22, 14, 0, 0, 0)...), nil},
+		"explicit curve": {append(hello, rec(22, 12, 0, 0, 4, 1, 0, 0x1d, 0)...), nil},
+		"short":          {append(hello, rec(22, 12, 0, 0, 1, 3)...), ErrMalformed},
+		"empty record":   {append(hello, rec(22)...), ErrMalformed},
+		"hello only":     {hello, ErrIncomplete},
+	}
+	for name, c := range cases {
+		if g, err := ServerCurve(c.in); g != 0 || err != c.err {
+			t.Errorf("%s: 0x%04x, %v, want 0, %v", name, g, err, c.err)
+		}
+	}
+}
+
+func TestUsesECDHE(t *testing.T) {
+	for _, s := range append(tls.CipherSuites(), tls.InsecureCipherSuites()...) {
+		want := strings.HasPrefix(s.Name, "TLS_ECDHE_")
+		if got := UsesECDHE(s.ID); got != want {
+			t.Errorf("UsesECDHE(%s) = %v, want %v", s.Name, got, want)
+		}
+	}
+	for _, id := range []uint16{0xc004, 0xc00e, 0xc025, 0xc02d, 0xc031, 0xc035, 0xccaa, 0x009e} {
+		if UsesECDHE(id) { // static ECDH, ECDHE_PSK, DHE
+			t.Errorf("UsesECDHE(0x%04x) = true", id)
+		}
+	}
+}
+
 func TestClientHelloOffersHybrid(t *testing.T) {
 	cb, sb := handshake(t, &tls.Config{}, &tls.Config{})
 	ch, _ := parseBoth(t, cb, sb)
@@ -231,7 +316,9 @@ func TestNotTLS(t *testing.T) {
 
 func FuzzReadHandshake(f *testing.F) {
 	f.Add([]byte{0x16, 0x03, 0x01, 0x00, 0x04, 0x02, 0x00, 0x00, 0x00})
+	f.Add([]byte{0x16, 0x03, 0x03, 0x00, 0x08, 0x0c, 0x00, 0x00, 0x04, 0x03, 0x00, 0x1d, 0x00})
 	f.Fuzz(func(t *testing.T, b []byte) {
+		_, _ = ServerCurve(b)
 		typ, body, err := ReadHandshake(b)
 		if err != nil {
 			return

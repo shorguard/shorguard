@@ -63,7 +63,7 @@ Existing CBOM tools scan source code. Source code is not what's running. shorgua
 A DaemonSet agent on every node opens an `AF_PACKET` socket in the host network namespace and follows **new** TCP connections just long enough to read the cleartext opening:
 
 - **TLS 1.3:** the negotiated key exchange group is in the ServerHello's `key_share` extension, in cleartext. No decryption needed.
-- **TLS 1.2 and older:** flagged `legacy_tls` (no standard PQ key exchange exists for them).
+- **TLS 1.2 and older:** flagged `legacy_tls` (no standard PQ key exchange exists for them). The curve is read from the server's ServerKeyExchange message, also in cleartext.
 - **Plaintext:** HTTP/1.x, h2c, and Postgres without SSL are flagged `PLAINTEXT`. Postgres `SSLRequest` followed by TLS is handled correctly (pgvector users, this one's for you).
 
 Connections are then resolved to Kubernetes workloads (Deployment, StatefulSet, DaemonSet, static control-plane pods) and aggregated per workload pair. Each connection is counted exactly once cluster-wide: the agent on the server's node records it, after Service DNAT, so Services resolve to real backends.
@@ -89,7 +89,7 @@ Whether a *hybrid* containing ML-KEM-1024 satisfies a given CNSA 2.0 program is 
 | `legacy_tls` | TLS 1.2 or older |
 | `mixed_tiers` | The same workload pair negotiated different tiers over time (version skew, partial rollout, downgrade) |
 | `deprecated_group` | Pre-standard PQ draft group such as `X25519Kyber768Draft00` |
-| `weak_curve` | Classical key exchange on a curve under 384 bits (`secp256r1`, `x25519`), which hits NIST's deadline first. NIST doesn't list `x25519` by name; shorguard includes it because its strength matches P-256. TLS 1.3 only |
+| `weak_curve` | Classical key exchange on a curve under 384 bits (`secp256r1`, `x25519`), which hits NIST's deadline first. Covers TLS 1.3 and older versions. NIST doesn't list `x25519` by name; shorguard includes it because its strength matches P-256 |
 | `hello_retry` | Server forced a HelloRetryRequest (extra round trip) |
 | `plaintext` | No TLS |
 
@@ -109,7 +109,7 @@ SOURCE                     DEST                        PORT  TIER       GROUP   
 ml-serving/inference-gw    ml-serving/llm-server       8080  PLAINTEXT  http            10     plaintext
 agents/support-agent       agents/mcp-tools            8443  CLASSICAL  secp256r1       6      hello_retry,server_declined_pq,weak_curve
 ml-serving/rag-api         ml-serving/vector-db        6333  CLASSICAL  x25519          8      server_declined_pq,weak_curve
-payments/checkout          payments/ledger-legacy      8443  CLASSICAL  x25519          5      server_declined_pq,weak_curve
+payments/checkout          payments/ledger-legacy      8443  CLASSICAL  x25519          5      legacy_tls,server_declined_pq,weak_curve
 payments/checkout          payments/ledger             8443  PQ         X25519MLKEM768  5
 ml-training/trainer        ml-training/model-registry  8443  CNSA2      MLKEM1024       6
 
@@ -195,7 +195,7 @@ sudo ./bin/shorguard-agent -no-k8s -listen 127.0.0.1:9477
 
 | Path | What it is |
 |---|---|
-| `internal/tlsparse` | ClientHello / ServerHello / HelloRetryRequest parser (fuzzed) |
+| `internal/tlsparse` | ClientHello / ServerHello / HelloRetryRequest / TLS 1.2 curve parser (fuzzed) |
 | `internal/tier` | TLS group registry and tier classification |
 | `internal/capture` | AF_PACKET source, TCP reassembly, protocol detection |
 | `internal/k8s` | Minimal read-only API client and IP-to-workload resolver |
@@ -214,6 +214,7 @@ AI infrastructure is where harvest-now-decrypt-later hurts most: training data, 
 ### v0.1: "The Map"
 
 - [x] Node agent: AF_PACKET capture, TCP reassembly, TLS 1.3 ServerHello / HRR parsing
+- [x] TLS 1.2 curve detection (ServerKeyExchange)
 - [x] Plaintext detection (HTTP/1.x, h2c, Postgres) and Postgres SSLRequest handling
 - [x] Pod/workload attribution, exactly-once counting across nodes
 - [x] Tier classification and findings
@@ -266,7 +267,7 @@ spec:
 
 - Only connections opened **after** the agent starts are observed.
 - TLS on non-TCP transports (QUIC) and TLS inside STARTTLS-style protocols other than Postgres are reported as `UNKNOWN`.
-- `weak_curve` covers TLS 1.3 only. The agent does not read the curve of a TLS 1.2 handshake, so those show as `legacy_tls`.
+- For TLS 1.2 and older, the curve is reported for ECDHE with a certificate. Resumed sessions have no key exchange to report, and RSA, finite-field DHE and PSK suites show the TLS version (`TLS1.2`) in the GROUP column instead.
 - IPv6 packets with extension headers are skipped.
 - The resolver polls the API server every 15s. A handshake with an unknown IP inside a pod CIDR (usually a pod newer than the last poll) is held for up to 30s while the resolver refreshes every 2s, so it gets recorded by name. A pod that comes and goes within that window shows under its IP.
 - Packet capture is userspace; very high-throughput nodes will want the planned eBPF path.

@@ -66,6 +66,14 @@ type Group struct {
 // Code points from the IANA TLS Supported Groups registry and
 // RFC 10024 (hybrids) / draft-ietf-tls-mlkem.
 var groups = map[uint16]Group{
+	// TLS 1.2 and older only.
+	0x0013: {ID: 0x0013, Name: "secp192r1", Tier: Classical, WeakCurve: true},
+	0x0015: {ID: 0x0015, Name: "secp224r1", Tier: Classical, WeakCurve: true},
+	0x0016: {ID: 0x0016, Name: "secp256k1", Tier: Classical, WeakCurve: true},
+	0x001a: {ID: 0x001a, Name: "brainpoolP256r1", Tier: Classical, WeakCurve: true},
+	0x001b: {ID: 0x001b, Name: "brainpoolP384r1", Tier: Classical},
+	0x001c: {ID: 0x001c, Name: "brainpoolP512r1", Tier: Classical},
+
 	0x0017: {ID: 0x0017, Name: "secp256r1", Tier: Classical, WeakCurve: true},
 	0x0018: {ID: 0x0018, Name: "secp384r1", Tier: Classical},
 	0x0019: {ID: 0x0019, Name: "secp521r1", Tier: Classical},

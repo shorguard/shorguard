@@ -20,7 +20,7 @@ SGCTL=bin/sgctl
 # src dst expected-worst-tier [required findings...]
 CHECKS=(
   "payments/checkout      payments/ledger           PQ"
-  "payments/checkout      payments/ledger-legacy    CLASSICAL  server_declined_pq weak_curve"
+  "payments/checkout      payments/ledger-legacy    CLASSICAL  legacy_tls server_declined_pq weak_curve"
   "ml-serving/rag-api     ml-serving/vector-db      CLASSICAL  server_declined_pq weak_curve"
   "ml-serving/inference-gw ml-serving/llm-server    PLAINTEXT  plaintext"
   "agents/support-agent   agents/mcp-tools          CLASSICAL  server_declined_pq hello_retry weak_curve"
@@ -94,6 +94,17 @@ while :; do
   fi
   sleep 10
 done
+
+echo
+echo "==> asserting the TLS 1.2 curve is reported"
+# ledger-legacy only speaks TLS 1.2, so its group comes from ServerKeyExchange.
+groups=$(jq -c '[ .[] | select(.source.workload == "checkout" and .dest.workload == "ledger-legacy") | .byGroup | keys[] ]' <<<"$json")
+if [[ "$groups" != '["x25519"]' ]]; then
+  echo "FAIL: checkout -> ledger-legacy groups are $groups, want [\"x25519\"]" >&2
+  dump_debug
+  exit 1
+fi
+echo "  ok"
 
 echo
 echo "==> asserting kubelet probe traffic is hidden by default and shown with -all"

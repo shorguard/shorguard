@@ -36,6 +36,7 @@ func main() {
 	target := flag.String("target", "", "client target, e.g. ledger:8443")
 	groups := flag.String("groups", "", "comma-separated key exchange groups (default: Go defaults). Known: X25519MLKEM768,X25519,P256,P384,P521")
 	plaintext := flag.Bool("plaintext", false, "use plain HTTP instead of TLS")
+	maxTLS := flag.String("max-tls", "1.3", "highest TLS version the server accepts: 1.2 or 1.3")
 	interval := flag.Duration("interval", 5*time.Second, "client request interval")
 	flag.Parse()
 
@@ -45,7 +46,11 @@ func main() {
 	}
 	switch *mode {
 	case "server":
-		server(*listen, curves, *plaintext)
+		maxVersion, ok := map[string]uint16{"1.2": tls.VersionTLS12, "1.3": tls.VersionTLS13}[*maxTLS]
+		if !ok {
+			log.Fatalf("unknown -max-tls %q", *maxTLS)
+		}
+		server(*listen, curves, maxVersion, *plaintext)
 	case "client":
 		client(*target, curves, *plaintext, *interval)
 	default:
@@ -68,7 +73,7 @@ func parseCurves(s string) ([]tls.CurveID, error) {
 	return out, nil
 }
 
-func server(addr string, curves []tls.CurveID, plaintext bool) {
+func server(addr string, curves []tls.CurveID, maxVersion uint16, plaintext bool) {
 	host, _ := os.Hostname()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -83,8 +88,8 @@ func server(addr string, curves []tls.CurveID, plaintext bool) {
 		log.Printf("serving plain HTTP on %s", addr)
 		log.Fatal(srv.ListenAndServe())
 	}
-	srv.TLSConfig = &tls.Config{Certificates: []tls.Certificate{selfSigned(host)}, CurvePreferences: curves}
-	log.Printf("serving HTTPS on %s groups=%v", addr, curves)
+	srv.TLSConfig = &tls.Config{Certificates: []tls.Certificate{selfSigned(host)}, CurvePreferences: curves, MaxVersion: maxVersion}
+	log.Printf("serving HTTPS on %s groups=%v max=%s", addr, curves, tls.VersionName(maxVersion))
 	log.Fatal(srv.ListenAndServeTLS("", ""))
 }
 

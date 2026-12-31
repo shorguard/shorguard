@@ -193,7 +193,7 @@ func (s *Store) WriteMetrics(w io.Writer) {
 }
 
 // groupTier recovers the tier for a group label. Plaintext protocols and
-// TLS version labels (TLS 1.2 has no group) map to fixed tiers.
+// TLS version labels (TLS 1.2 without an observed curve) map to fixed tiers.
 func groupTier(e *model.Edge, g string) tier.Tier {
 	switch {
 	case g == model.ProtoHTTP || g == model.ProtoH2C || g == model.ProtoPGPlain:
