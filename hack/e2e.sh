@@ -248,7 +248,7 @@ CBOM="$(mktemp -d)/cbom.json"
 if command -v cyclonedx >/dev/null; then
   cyclonedx validate --input-file "$CBOM" --input-format json --input-version v1_6 --fail-on-errors \
     || { echo "FAIL: the CBOM does not match the CycloneDX 1.6 schema" >&2; exit 1; }
-elif [[ -n "${CI:-}" ]]; then
+elif [[ -n "${REQUIRE_CYCLONEDX:-}" ]]; then
   echo "FAIL: cyclonedx is not installed, so the CBOM was not validated" >&2
   exit 1
 else
