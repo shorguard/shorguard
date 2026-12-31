@@ -12,7 +12,7 @@ It never implements cryptography, never decrypts traffic, and never touches priv
 
 <p align="center"><sub>Recorded in CI against the <a href="#try-it-in-5-minutes-kind">kind demo</a> from <a href="demo/demo.tape"><code>demo/demo.tape</code></a>. Site: <a href="https://shorguard.github.io/shorguard/">shorguard.github.io/shorguard</a></sub></p>
 
-> **Status: v0.1 pre-alpha.** The node agent and `sgctl map` work. Inventory (CBOM), policy CRDs and enforcement are on the [roadmap](#roadmap). Contributors welcome.
+> **Status: v0.1 pre-alpha.** The node agent, `sgctl map` and the `sgctl creds` certificate scan work. CBOM export, policy CRDs and enforcement are on the [roadmap](#roadmap). Contributors welcome.
 
 ---
 
@@ -135,6 +135,48 @@ Two kinds of rows are left out unless you pass `-all`. The footer says how many 
 
 `-min-tier` gates exactly the rows that are shown, in both table and `-o json` output, after `-n` and the filters above. So `sgctl map -min-tier PQ` ignores probe traffic, and `sgctl map -all -min-tier PQ` fails on it. The violation message goes to stderr so JSON output stays parseable, and an invalid tier name is an error (exit 1) rather than a silent pass.
 
+## Scan certificates: `sgctl creds`
+
+`sgctl map` covers key exchange. `sgctl creds` covers the other half, signatures: which certificates in the cluster use keys a quantum computer could forge, and which are ready for ML-DSA.
+
+```bash
+sgctl creds                      # cert-manager certificates and trust bundles in ConfigMaps
+sgctl creds -secrets             # also kubernetes.io/tls Secrets
+sgctl creds -n payments -o json  # one namespace, every certificate in each chain
+sgctl creds -min-tier PQ         # exits 2 if any credential is below PQ
+```
+
+NIST's [December 30 dates](https://csrc.nist.gov/projects/crypto-transitions/timelines) for signing:
+
+| Signing key | Deprecated | Disallowed |
+|---|---|---|
+| ECDSA on curves under 384 bits such as P-256, and Ed25519 | now | after 2027 |
+| RSA (2048 bits and up), ECDSA on P-384 and P-521, Ed448 | after 2028 | after 2032 |
+
+**What it reads.** It runs with your own kubectl access. The agent isn't involved and the chart's RBAC doesn't change.
+
+| Source | When | Access needed |
+|---|---|---|
+| cert-manager `Certificate` and `CertificateRequest` | default, if installed | the built-in `view` role |
+| CA certificates in ConfigMaps, such as `kube-root-ca.crt`, Istio's root and SPIRE's bundle | default | the built-in `view` role |
+| `tls.crt` and `ca.crt` in `kubernetes.io/tls` Secrets | only with `-secrets` | list on Secrets |
+
+The API server can only return whole Secrets, so with `-secrets` the kubectl process receives `tls.key` too. It is told to print only the two certificate fields, so the key never reaches `sgctl` or its output.
+
+**Tiers.** A credential gets the worst tier across its certificates, and each certificate gets the worse of its key and the signature on it. A self-signed root is rated on its key alone. RSA, ECDSA and EdDSA are `CLASSICAL`. ML-DSA-44, ML-DSA-65, SLH-DSA, LMS and XMSS are `PQ`. ML-DSA-87, the CNSA 2.0 signature level, is `CNSA2`. Anything else, including composite ML-DSA, is `UNKNOWN`, which fails every `-min-tier`.
+
+| Note | Meaning |
+|---|---|
+| `weak_curve` | Key on a curve under 384 bits, or Ed25519, which hits NIST's deadline first |
+| `outlives_deadline` | Valid past the date NIST disallows signing with its key |
+| `classical_issuer` | Post-quantum key, but signed by a classical CA. **Fix the issuer.** |
+| `weak_rsa` | RSA under 2048 bits, already disallowed |
+| `sha1_signature` | Signed over SHA-1 |
+| `spiffe` | The certificate carries a SPIFFE ID |
+| `declared` | No issued certificate was readable, so the key comes from the `Certificate` spec |
+
+**What it misses.** SVIDs that SPIRE or a service mesh delivers straight to a workload are held in memory, not in the API, so only their trust bundle shows up. SVIDs issued through cert-manager show up while their `CertificateRequest` exists. Certificates in Opaque Secrets, in ConfigMap `binaryData` or inside images aren't read, and neither are SSH keys or JWT signing keys.
+
 ## Install on a real cluster
 
 Every release tag publishes:
@@ -200,6 +242,7 @@ sudo ./bin/shorguard-agent -no-k8s -listen 127.0.0.1:9477
 | `internal/capture` | AF_PACKET source, TCP reassembly, protocol detection |
 | `internal/k8s` | Minimal read-only API client and IP-to-workload resolver |
 | `internal/store` | Dedupe, aggregation, HTTP API, Prometheus metrics |
+| `internal/certs` | Certificate parser and signature algorithm classification (fuzzed) |
 | `cmd/shorguard-agent` | The DaemonSet binary |
 | `cmd/sgctl` | The CLI |
 | `deploy/helm/shorguard` | Helm chart |
@@ -227,7 +270,7 @@ AI infrastructure is where harvest-now-decrypt-later hurts most: training data, 
 
 ### v0.2: "The Inventory"
 
-- [ ] Credential scanner (Secrets, cert-manager, SPIFFE SVIDs): signature algorithms, ML-DSA readiness
+- [x] Credential scanner, `sgctl creds` (TLS Secrets, cert-manager, SPIFFE IDs and trust bundles): signature algorithms, ML-DSA readiness
 - [ ] CycloneDX 1.6 CBOM export
 - [ ] OpenTelemetry export, starter Grafana dashboard
 - [ ] Watch-based resolver (replace polling), IPv6 extension headers

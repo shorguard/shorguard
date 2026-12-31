@@ -10,9 +10,14 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 TIMEOUT="${TIMEOUT:-180}"
+CERT_MANAGER="${CERT_MANAGER:-v1.22.0}"
 command -v jq >/dev/null || { echo "missing required tool: jq" >&2; exit 1; }
 
 ./demo/run.sh
+
+# For the sgctl creds checks at the end. Applied now so it starts up while the
+# map checks run.
+kubectl apply -f "https://github.com/cert-manager/cert-manager/releases/download/$CERT_MANAGER/cert-manager.yaml" >/dev/null
 
 go build -o bin/sgctl ./cmd/sgctl
 SGCTL=bin/sgctl
@@ -167,6 +172,74 @@ if [[ $rc -ne 2 ]]; then
   exit 1
 fi
 echo "  ok"
+
+echo
+echo "==> preparing credentials"
+kubectl -n cert-manager wait deploy --all --for=condition=Available --timeout=180s >/dev/null
+# The webhook can refuse connections for a moment after it reports ready.
+for i in $(seq 12); do
+  kubectl apply -f hack/e2e-credentials.yaml >/dev/null && break
+  [[ $i -lt 12 ]] || { echo "FAIL: could not create cert-manager test resources" >&2; exit 1; }
+  sleep 5
+done
+kubectl -n creds wait certificate --all --for=condition=Ready --timeout=120s >/dev/null
+# A TLS Secret with a post-quantum certificate. Its key is a marker that must
+# never show up in sgctl's output.
+kubectl -n creds create secret generic pq --type=kubernetes.io/tls \
+  --from-file=tls.crt=internal/certs/testdata/mldsa65.pem --from-literal=tls.key=PRIVATE-KEY-MARKER \
+  --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+# A user with only the built-in "view" role, which cannot read Secrets.
+kubectl -n creds create serviceaccount viewer --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+kubectl create clusterrolebinding creds-viewer --clusterrole=view --serviceaccount=creds:viewer \
+  --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+KUBECONFIG_VIEWER="$(mktemp)"
+trap 'rm -f "$KUBECONFIG_VIEWER"' EXIT
+kubectl config view --raw --minify --flatten >"$KUBECONFIG_VIEWER"
+token=$(kubectl -n creds create token viewer)
+KUBECONFIG="$KUBECONFIG_VIEWER" kubectl config set-credentials viewer --token="$token" >/dev/null
+KUBECONFIG="$KUBECONFIG_VIEWER" kubectl config set-context --current --user=viewer >/dev/null
+
+creds_fail() {
+  echo "FAIL: $1" >&2
+  "$SGCTL" creds -secrets || true
+  kubectl -n creds get certificates,certificaterequests,secrets || true
+  exit 1
+}
+
+echo
+echo "==> asserting sgctl creds works with the view role and reads no Secrets"
+json=$(KUBECONFIG="$KUBECONFIG_VIEWER" "$SGCTL" creds -o json) || creds_fail "sgctl creds failed as viewer"
+# tier, key and findings of one credential
+cred() { jq -r --arg k "$1" --arg n "$2" '.[] | select(.kind == $k and .name == $n) | [.tier, .key, (.findings // [] | join(","))] | join(" ")' <<<"$json"; }
+[[ "$(cred Certificate p256)" == "CLASSICAL ECDSA P-256 weak_curve" ]] || creds_fail "Certificate p256 is '$(cred Certificate p256)'"
+[[ "$(cred ConfigMap kube-root-ca.crt)" == CLASSICAL\ RSA-2048* ]] || creds_fail "ConfigMap kube-root-ca.crt is '$(cred ConfigMap kube-root-ca.crt)'"
+jq -e '.[] | select(.name == "p256") | (.declared | not) and .certificates[0].spiffeId == "spiffe://example.org/ns/creds/sa/p256"' <<<"$json" >/dev/null \
+  || creds_fail "Certificate p256 has no issued certificate or SPIFFE ID"
+jq -e 'any(.[]; .kind == "Secret") | not' <<<"$json" >/dev/null || creds_fail "Secrets were read without -secrets"
+echo "  ok"
+
+echo
+echo "==> asserting -min-tier cannot pass when Secrets are not readable"
+set +e
+KUBECONFIG="$KUBECONFIG_VIEWER" "$SGCTL" creds -secrets -min-tier CLASSICAL >/dev/null
+rc=$?
+set -e
+[[ $rc -eq 1 ]] || creds_fail "sgctl creds -secrets -min-tier CLASSICAL as viewer exited $rc, want 1"
+echo "  ok"
+
+echo
+echo "==> asserting sgctl creds -secrets"
+json=$("$SGCTL" creds -n creds -secrets -o json) || creds_fail "sgctl creds -secrets failed"
+[[ "$(cred Secret pq)" == "PQ ML-DSA-65 " ]] || creds_fail "Secret pq is '$(cred Secret pq)'"
+[[ -z "$(cred Secret p256-tls)" ]] || creds_fail "Secret p256-tls should fold into its Certificate"
+if grep -qE "PRIVATE-KEY-MARKER|$(printf PRIVATE-KEY-MARKER | base64)" <<<"$json"; then creds_fail "private key in the output"; fi
+set +e
+"$SGCTL" creds -n creds -min-tier PQ >/dev/null 2>&1
+rc=$?
+set -e
+[[ $rc -eq 2 ]] || creds_fail "sgctl creds -min-tier PQ exited $rc, want 2"
+echo "  ok"
+"$SGCTL" creds -secrets | sed 's/^/  /'
 
 echo
 echo "PASS"

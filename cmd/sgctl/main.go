@@ -30,6 +30,7 @@ const usage = `sgctl: shorguard command line
 Usage:
   sgctl map         [flags]   cluster map of connections and their quantum readiness tier
   sgctl handshakes  [flags]   recent individual handshakes
+  sgctl creds       [flags]   certificates in the cluster and their quantum readiness tier
   sgctl version
 
 Common flags:
@@ -51,6 +52,15 @@ map flags:
 
 handshakes flags:
   -limit N               handshakes per agent (default 50)
+
+creds flags (uses your own kubectl access, not the agents; of the common
+flags, only -context and -o apply):
+  -n NS[,NS]             only scan these namespaces
+  -secrets               also read tls.crt and ca.crt from kubernetes.io/tls
+                         Secrets; off by default, needs permission to list
+                         Secrets; private keys are never printed or parsed
+  -min-tier TIER         exit with status 2 if any credential is below TIER
+                         (CLASSICAL, PQ, CNSA2)
 `
 
 func main() {
@@ -64,6 +74,8 @@ func main() {
 		err = cmdMap(os.Args[2:])
 	case "handshakes", "hs":
 		err = cmdHandshakes(os.Args[2:])
+	case "creds", "credentials":
+		err = cmdCreds(os.Args[2:])
 	case "version":
 		fmt.Println(version.Version)
 	case "-h", "--help", "help":
