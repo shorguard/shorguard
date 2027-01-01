@@ -27,5 +27,12 @@ jobs:
         with:
           cluster_name: shorguard-demo
           config: demo/kind-config.yaml
+      - name: install cyclonedx-cli (validates the CBOM)
+        run: |
+          curl -sSfL -o /tmp/cyclonedx https://github.com/CycloneDX/cyclonedx-cli/releases/download/v0.33.1/cyclonedx-linux-x64
+          echo "bfc8b2538da86fe239bc53658bbb63c1c8c510a293c1e6891aa5bea5d3c58746  /tmp/cyclonedx" | sha256sum -c
+          sudo install /tmp/cyclonedx /usr/local/bin/cyclonedx
       - name: run e2e
+        env:
+          REQUIRE_CYCLONEDX: "1"
         run: ./hack/e2e.sh

@@ -31,6 +31,7 @@ Usage:
   sgctl map         [flags]   cluster map of connections and their quantum readiness tier
   sgctl handshakes  [flags]   recent individual handshakes
   sgctl creds       [flags]   certificates in the cluster and their quantum readiness tier
+  sgctl cbom        [flags]   CycloneDX 1.6 CBOM of the connections and certificates
   sgctl version
 
 Common flags:
@@ -61,6 +62,14 @@ flags, only -context and -o apply):
                          Secrets; private keys are never printed or parsed
   -min-tier TIER         exit with status 2 if any credential is below TIER
                          (CLASSICAL, PQ, CNSA2)
+
+cbom flags (always prints JSON to stdout; of the common flags, -o does not
+apply):
+  -n NS[,NS]             only cover these namespaces
+  -secrets               as for creds
+  -all                   also include node-local traffic, as for map
+  -only PART             connections or certificates (default both)
+  -name NAME             cluster name to put in the CBOM
 `
 
 func main() {
@@ -76,6 +85,8 @@ func main() {
 		err = cmdHandshakes(os.Args[2:])
 	case "creds", "credentials":
 		err = cmdCreds(os.Args[2:])
+	case "cbom":
+		err = cmdCBOM(os.Args[2:])
 	case "version":
 		fmt.Println(version.Version)
 	case "-h", "--help", "help":
@@ -105,6 +116,7 @@ type source struct {
 	port       int
 	output     string
 	httpClient *http.Client
+	unreached  int // agents the last fetch could not read
 }
 
 func (s *source) register(fs *flag.FlagSet) {
@@ -159,6 +171,7 @@ func (s *source) fetch(path string, fn func(agent string, body []byte) error) er
 			return err
 		}
 	}
+	s.unreached = len(failed)
 	if len(failed) > 0 {
 		fmt.Fprintf(os.Stderr, "warning: could not reach %d agent(s): %s\n", len(failed), strings.Join(failed, ", "))
 	}
@@ -210,6 +223,35 @@ type edgeKey struct {
 	port     uint16
 }
 
+// edges reads every agent and merges what they saw per workload pair.
+func (s *source) edges() (edges []*model.Edge, agents int, err error) {
+	merged := map[edgeKey]*model.Edge{}
+	err = s.fetch("/v1/connections", func(agent string, body []byte) error {
+		var resp model.ConnectionsResponse
+		if err := json.Unmarshal(body, &resp); err != nil {
+			return fmt.Errorf("agent %s: %w", agent, err)
+		}
+		agents++
+		for _, e := range resp.Edges {
+			k := edgeKey{e.Source, e.Dest, e.Port}
+			if m, ok := merged[k]; ok {
+				m.Merge(e)
+			} else {
+				merged[k] = e
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	edges = make([]*model.Edge, 0, len(merged))
+	for _, e := range merged {
+		edges = append(edges, e)
+	}
+	return edges, agents, nil
+}
+
 func cmdMap(args []string) error {
 	fs := flag.NewFlagSet("map", flag.ExitOnError)
 	var src source
@@ -228,31 +270,9 @@ func cmdMap(args []string) error {
 		minTier = t
 	}
 
-	merged := map[edgeKey]*model.Edge{}
-	agents := 0
-	err := src.fetch("/v1/connections", func(agent string, body []byte) error {
-		var resp model.ConnectionsResponse
-		if err := json.Unmarshal(body, &resp); err != nil {
-			return fmt.Errorf("agent %s: %w", agent, err)
-		}
-		agents++
-		for _, e := range resp.Edges {
-			k := edgeKey{e.Source, e.Dest, e.Port}
-			if m, ok := merged[k]; ok {
-				m.Merge(e)
-			} else {
-				merged[k] = e
-			}
-		}
-		return nil
-	})
+	in, agents, err := src.edges()
 	if err != nil {
 		return err
-	}
-
-	in := make([]*model.Edge, 0, len(merged))
-	for _, e := range merged {
-		in = append(in, e)
 	}
 	v := selectEdges(in, viewOpts{namespace: *ns, all: *all})
 	edges := v.edges

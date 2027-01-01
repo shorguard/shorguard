@@ -12,7 +12,7 @@ It never implements cryptography, never decrypts traffic, and never touches priv
 
 <p align="center"><sub>Recorded in CI against the <a href="#try-it-in-5-minutes-kind">kind demo</a> from <a href="demo/demo.tape"><code>demo/demo.tape</code></a>. Site: <a href="https://shorguard.github.io/shorguard/">shorguard.github.io/shorguard</a></sub></p>
 
-> **Status: v0.1 pre-alpha.** The node agent, `sgctl map` and the `sgctl creds` certificate scan work. CBOM export, policy CRDs and enforcement are on the [roadmap](#roadmap). Contributors welcome.
+> **Status: v0.1 pre-alpha.** The node agent, `sgctl map`, the `sgctl creds` certificate scan and the `sgctl cbom` export work. Policy CRDs and enforcement are on the [roadmap](#roadmap). Contributors welcome.
 
 ---
 
@@ -177,6 +177,31 @@ The API server can only return whole Secrets, so with `-secrets` the kubectl pro
 
 **What it misses.** SVIDs that SPIRE or a service mesh delivers straight to a workload are held in memory, not in the API, so only their trust bundle shows up. SVIDs issued through cert-manager show up while their `CertificateRequest` exists. Certificates in Opaque Secrets, in ConfigMap `binaryData` or inside images aren't read, and neither are SSH keys or JWT signing keys.
 
+## Export a CBOM: `sgctl cbom`
+
+`sgctl cbom` writes the connections and the certificates into one [CycloneDX 1.6](https://cyclonedx.org/capabilities/cbom/) cryptography bill of materials, for tools and auditors that want a machine-readable inventory.
+
+```bash
+sgctl cbom -name prod-eu > cbom.json            # -name labels the cluster
+sgctl cbom -secrets -n payments > cbom.json     # one namespace, with TLS Secrets
+sgctl cbom -only certificates > cbom.json       # without the agents
+```
+
+It reads what `sgctl map` and `sgctl creds` read, with the same access.
+
+| In the cluster | In the CBOM |
+|---|---|
+| Workloads and nodes | `application` and `platform` components |
+| TLS between two workloads on a port | a `protocol` asset with the TLS version and links to its key exchange groups. Both workloads depend on it |
+| Key exchange and signature algorithms | `algorithm` assets with their NIST quantum security level, which is 0 for quantum-vulnerable ones. A hybrid is a `combiner` that depends on both halves |
+| Certificates | `certificate` assets, one per certificate however many objects hold it, with every location listed |
+| Public keys | `related-crypto-material` assets. Private keys are never included |
+| Plaintext and unrecognised connections | `shorguard:plaintext-from` and `shorguard:unclassified-from` properties on the workload that accepted them, since they are not cryptographic assets |
+
+Tiers and findings are in `shorguard:tier` and `shorguard:finding` properties. Anything the scan left out or could not read is in the `shorguard:scan:*` properties of the document's metadata, and the inventory is always marked `incomplete`, because shorguard only sees connections made while it runs.
+
+A CBOM names your workloads, their traffic and external addresses they talk to, so treat it as internal. It doesn't list cipher suites. TLS versions need an agent as new as `sgctl`; with an older one they are left out.
+
 ## Install on a real cluster
 
 Every release tag publishes:
@@ -218,7 +243,7 @@ sudo ./bin/shorguard-agent -no-k8s -listen 127.0.0.1:9477
 3. **Zero-touch install.** No sidecars, no app changes, no private keys, read-only RBAC.
 4. **Zero third-party dependencies in the agent.** It runs privileged on every node, so its supply chain is the Go standard library and nothing else.
 5. **Speak compliance.** Output maps to NSA's Inventory, Assess, Triage steps.
-6. **Standards out.** Prometheus today; CycloneDX CBOM, OpenTelemetry and SARIF next.
+6. **Standards out.** Prometheus and CycloneDX CBOM today; OpenTelemetry and SARIF next.
 
 ## Architecture
 
@@ -243,6 +268,7 @@ sudo ./bin/shorguard-agent -no-k8s -listen 127.0.0.1:9477
 | `internal/k8s` | Minimal read-only API client and IP-to-workload resolver |
 | `internal/store` | Dedupe, aggregation, HTTP API, Prometheus metrics |
 | `internal/certs` | Certificate parser and signature algorithm classification (fuzzed) |
+| `internal/cbom` | CycloneDX 1.6 CBOM model and algorithm properties |
 | `cmd/shorguard-agent` | The DaemonSet binary |
 | `cmd/sgctl` | The CLI |
 | `deploy/helm/shorguard` | Helm chart |
@@ -271,7 +297,7 @@ AI infrastructure is where harvest-now-decrypt-later hurts most: training data, 
 ### v0.2: "The Inventory"
 
 - [x] Credential scanner, `sgctl creds` (TLS Secrets, cert-manager, SPIFFE IDs and trust bundles): signature algorithms, ML-DSA readiness
-- [ ] CycloneDX 1.6 CBOM export
+- [x] CycloneDX 1.6 CBOM export, `sgctl cbom`
 - [ ] OpenTelemetry export, starter Grafana dashboard
 - [ ] Watch-based resolver (replace polling), IPv6 extension headers
 - [ ] Serve the agent API over TLS with hybrid PQ key exchange (eat our own dog food)

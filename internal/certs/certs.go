@@ -64,12 +64,16 @@ type Certificate struct {
 	Issuer     string    `json:"issuer,omitempty"`
 	Key        string    `json:"key"`
 	Signature  string    `json:"signature,omitempty"`
+	NotBefore  time.Time `json:"notBefore"`
 	NotAfter   time.Time `json:"notAfter"`
 	SelfSigned bool      `json:"selfSigned,omitempty"`
 	SPIFFEID   string    `json:"spiffeId,omitempty"`
 	SHA256     string    `json:"sha256"`
-	Tier       tier.Tier `json:"tier"`
-	Findings   []string  `json:"findings,omitempty"`
+	// KeySHA256 is the digest of the SubjectPublicKeyInfo, the same for every
+	// certificate issued for one key.
+	KeySHA256 string    `json:"keySha256"`
+	Tier      tier.Tier `json:"tier"`
+	Findings  []string  `json:"findings,omitempty"`
 }
 
 // ParsePEM returns every certificate in data. Blocks of any other type, such
@@ -95,6 +99,7 @@ func ParsePEM(data []byte) (out []Certificate, bad int) {
 }
 
 type spki struct {
+	Raw       asn1.RawContent
 	Algorithm pkix.AlgorithmIdentifier
 	PublicKey asn1.BitString
 }
@@ -125,6 +130,7 @@ func Parse(der []byte) (Certificate, error) {
 		return Certificate{}, fmt.Errorf("parse certificate: %w", err)
 	}
 	sum := sha256.Sum256(der[:len(der)-len(rest)])
+	keySum := sha256.Sum256(raw.TBS.SPKI.Raw)
 	key := keyAlgorithm(raw.TBS.SPKI)
 	sig := signatureAlgorithm(raw.Signature.Algorithm)
 	c := Certificate{
@@ -132,10 +138,12 @@ func Parse(der []byte) (Certificate, error) {
 		Issuer:     name(raw.TBS.Issuer.FullBytes),
 		Key:        key.Name,
 		Signature:  sig.Name,
+		NotBefore:  raw.TBS.Validity.NotBefore.UTC(),
 		NotAfter:   raw.TBS.Validity.NotAfter.UTC(),
 		SelfSigned: bytes.Equal(raw.TBS.Subject.FullBytes, raw.TBS.Issuer.FullBytes),
 		SPIFFEID:   spiffeID(raw.TBS.Exts),
 		SHA256:     hex.EncodeToString(sum[:]),
+		KeySHA256:  hex.EncodeToString(keySum[:]),
 		Tier:       key.Tier,
 	}
 	c.Findings = keyFindings(key, c.NotAfter)
@@ -299,6 +307,20 @@ func signatureAlgorithm(id asn1.ObjectIdentifier) Algorithm {
 		return a
 	}
 	return Algorithm{Name: oid, Tier: tier.Unknown}
+}
+
+// OID returns the object identifier behind an algorithm name used in
+// Certificate.Key or Certificate.Signature. It is empty for RSA and ECDSA
+// keys, whose OID says nothing about the size or curve in the name.
+func OID(name string) string {
+	for _, m := range []map[string]Algorithm{signatures, oneOID} {
+		for oid, a := range m {
+			if a.Name == name {
+				return oid
+			}
+		}
+	}
+	return ""
 }
 
 // name renders a distinguished name as its common name, or in full if it has none.
