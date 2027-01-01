@@ -146,6 +146,23 @@ echo "  ok       default map hides it"
 "$SGCTL" map | tail -n 3 | sed 's/^/  /'
 
 echo
+echo "==> asserting the agents' own API negotiates a post-quantum key exchange"
+# Kubelet readiness probes and the API server's pod proxy (sgctl) connect to
+# the agents, which see those handshakes like any others.
+own=$(jq -c '[ .[] | select(.dest.namespace == "shorguard" and .dest.workload == "shorguard-agent" and .port == 9477) ]' <<<"$all_json")
+if [[ "$(jq 'length > 0 and all(.[]; .worstTier == "PQ" and (.byGroup | keys) == ["X25519MLKEM768"])' <<<"$own")" != "true" ]]; then
+  echo "FAIL: connections to the agents' API are not all X25519MLKEM768: $own" >&2
+  dump_debug
+  exit 1
+fi
+agent_pod=$(kubectl -n shorguard get pods -l app.kubernetes.io/name=shorguard -o jsonpath='{.items[0].metadata.name}')
+if kubectl get --raw "/api/v1/namespaces/shorguard/pods/$agent_pod:9477/proxy/v1/connections" >/dev/null 2>&1; then
+  echo "FAIL: the agent API still answers plain HTTP" >&2
+  exit 1
+fi
+echo "  ok       $(jq 'map(.count) | add' <<<"$own") connections, all X25519MLKEM768"
+
+echo
 echo "==> asserting -min-tier PQ exits 2"
 set +e
 "$SGCTL" map -min-tier PQ >/dev/null
@@ -268,6 +285,38 @@ cbom_has "certificate from a Secret" 'any(.components[]; .cryptoProperties.asset
   and .cryptoProperties.certificateProperties.signatureAlgorithmRef != null
   and any(.evidence.occurrences[]; .location == "Secret creds/pq"))'
 if grep -qE "PRIVATE-KEY-MARKER|$(printf PRIVATE-KEY-MARKER | base64)" "$CBOM"; then creds_fail "private key in the CBOM"; fi
+
+# Restarts the agents, which empties the map, so the demo recording skips it.
+if [[ -n "${E2E_TLS_MODES:-}" ]]; then
+  redeploy() {
+    helm upgrade shorguard deploy/helm/shorguard -n shorguard --set image.repository=shorguard-agent \
+      --set image.tag=dev --set image.pullPolicy=Never "$@" >/dev/null
+    kubectl -n shorguard rollout status ds/shorguard-agent --timeout=180s >/dev/null
+  }
+  echo
+  echo "==> asserting the agent API with a certificate from a Secret"
+  kubectl -n shorguard apply -f hack/e2e-agent-certificate.yaml >/dev/null
+  kubectl -n shorguard wait certificate agent-api --for=condition=Ready --timeout=120s >/dev/null
+  redeploy --set agent.tls.secretName=agent-api
+  want=$(kubectl -n shorguard get secret agent-api -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -fingerprint -sha256)
+  kubectl -n shorguard port-forward ds/shorguard-agent 19477:9477 >/dev/null &
+  forward=$!
+  got=""
+  for _ in $(seq 15); do
+    got=$(openssl s_client -connect 127.0.0.1:19477 </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null) && break
+    sleep 1
+  done
+  kill "$forward"
+  [[ -n "$want" && "$got" == "$want" ]] || { echo "FAIL: agent serves '$got', want '$want'" >&2; dump_debug; exit 1; }
+  "$SGCTL" map -o json >/dev/null || { echo "FAIL: sgctl map with agent.tls.secretName" >&2; dump_debug; exit 1; }
+  echo "  ok"
+
+  echo
+  echo "==> asserting sgctl reads agents with TLS off"
+  redeploy --set agent.tls.enabled=false
+  "$SGCTL" map -o json >/dev/null || { echo "FAIL: sgctl map with agent.tls.enabled=false" >&2; dump_debug; exit 1; }
+  echo "  ok"
+fi
 
 echo
 echo "PASS"

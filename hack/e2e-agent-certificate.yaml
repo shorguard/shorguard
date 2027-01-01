@@ -1,0 +1,20 @@
+# A cert-manager certificate for the agent API, used by hack/e2e.sh.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: agent-api
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: agent-api
+spec:
+  secretName: agent-api
+  dnsNames: [shorguard-agent.shorguard.svc]
+  privateKey:
+    algorithm: ECDSA
+    size: 384
+  issuerRef:
+    name: agent-api

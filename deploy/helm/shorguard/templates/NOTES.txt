@@ -4,6 +4,11 @@ Give them a minute to observe new connections, then run:
 
   sgctl map -agent-namespace {{ .Release.Namespace }}
 
+{{ if eq (include "shorguard.scheme" .) "https" -}}
+The agents serve their API over TLS, so use sgctl v0.2.1 or newer. Older
+versions can't read them, and their "-min-tier" check passes regardless.
+
+{{ end -}}
 Only connections opened after the agents start are observed.
 
 To let other users or CI run sgctl, bind them to the "shorguard-reader" Role

@@ -4,7 +4,7 @@
 
 shorguard passively observes real TLS handshakes between pods, classifies every connection's key exchange by quantum readiness, and shows you a live map of your cluster, with first-class attention to AI workloads.
 
-It never implements cryptography, never decrypts traffic, and never touches private keys. It watches, inventories and scores.
+It never implements cryptography, never decrypts traffic, and never touches your workloads' private keys. It watches, inventories and scores.
 
 <p align="center">
   <img src="https://shorguard.github.io/shorguard/demo.gif" alt="sgctl map listing pod-to-pod connections by quantum readiness tier against the kind demo cluster, then sgctl map -min-tier PQ exiting 2" width="900">
@@ -133,7 +133,7 @@ Two kinds of rows are left out unless you pass `-all`. The footer says how many 
 - **Node-local traffic.** Connections from a node, or from a `hostNetwork` pod (which shares the node's IP), to a workload pod. That is mostly kubelet liveness, readiness and startup probes, which are often plain HTTP by design and would otherwise drown the map and trip `-min-tier`. The agent recognises the node's InternalIP and ExternalIP, plus the first address of the node's pod CIDR, which bridge and ptp CNIs use as the source of node-to-pod traffic. Node traffic to the control plane (kubelet to kube-apiserver, apiserver to etcd) and node to node traffic stay visible, because that is real cluster TLS.
 - **UNKNOWN rows.** Non-TLS streams the agent could not recognise.
 
-`-min-tier` gates exactly the rows that are shown, in both table and `-o json` output, after `-n` and the filters above. So `sgctl map -min-tier PQ` ignores probe traffic, and `sgctl map -all -min-tier PQ` fails on it. The violation message goes to stderr so JSON output stays parseable, and an invalid tier name is an error (exit 1) rather than a silent pass.
+`-min-tier` gates exactly the rows that are shown, in both table and `-o json` output, after `-n` and the filters above. So `sgctl map -min-tier PQ` ignores probe traffic, and `sgctl map -all -min-tier PQ` fails on it. If any agent can't be read, the gate fails with exit 1, because it can't vouch for connections it didn't see. The violation message goes to stderr so JSON output stays parseable, and an invalid tier name is an error (exit 1) rather than a silent pass.
 
 ## Scan certificates: `sgctl creds`
 
@@ -224,7 +224,27 @@ The agent image from `main` is published too, as `:main` and `:sha-<commit>`, fo
 
 `sgctl` uses your kubectl context and reads agents through the API server's pod proxy. Bind the `shorguard-reader` Role (created by the chart) to anyone who should run it.
 
-The agent also serves `/metrics` (Prometheus), `/v1/connections` and `/v1/handshakes` on port 9477, and can log every handshake as JSON (`agent.logHandshakes=true`) for SIEM ingestion.
+The agent also serves `/metrics` (Prometheus), `/v1/connections` and `/v1/handshakes` on port 9477 over [post-quantum TLS](#the-agents-own-api), and can log every handshake as JSON (`agent.logHandshakes=true`) for SIEM ingestion.
+
+### The agent's own API
+
+The agent serves its API over TLS 1.3 and picks the hybrid post-quantum `X25519MLKEM768` key exchange whenever the client supports it. All of it is Go's standard `crypto/tls`. You can check it with shorguard itself: `sgctl map -all -n shorguard` shows who connects to the agents and with which key exchange.
+
+- **Clients without post-quantum support still connect**, over classical TLS 1.3, and show up as `CLASSICAL`. The API server and kubelet support it from Kubernetes 1.33.
+- **The certificate is self-signed by default.** Each agent generates it in memory, so the chart needs no Secret and no extra RBAC. That stops anyone recording the traffic to decrypt later. It doesn't prove to a client that it reached the real agent. `sgctl` doesn't lose anything by that, because it goes through the API server's pod proxy, which never verifies pod certificates.
+- **To use your own certificate**, set `agent.tls.secretName` to a `kubernetes.io/tls` Secret in the release namespace, for example one issued by cert-manager. Agents pick up renewals within a minute or so of the kubelet updating the mounted Secret, without a restart.
+- **To turn TLS off**, set `agent.tls.enabled=false`.
+
+**Prometheus** needs to scrape over HTTPS. The pods carry a `prometheus.io/scheme: https` annotation, but with the self-signed certificate the scrape job also needs this (or use your own certificate and its CA):
+
+```yaml
+tls_config:
+  insecure_skip_verify: true
+```
+
+With a `PodMonitor`, use `port: https`, `scheme: https` and `tlsConfig.insecureSkipVerify: true`.
+
+**Upgrading from v0.2.0 or older:** upgrade `sgctl` first, everywhere it runs, and the chart second. New `sgctl` reads old and new agents. Old `sgctl` can't read agents that use TLS, and its `-min-tier` check then **passes** with only a warning on stderr. From v0.2.1, `-min-tier` fails if any agent can't be read.
 
 ### Run without Kubernetes
 
@@ -236,11 +256,13 @@ sudo ./bin/shorguard-agent -no-k8s -listen 127.0.0.1:9477
 ./bin/sgctl map -agent-url http://127.0.0.1:9477
 ```
 
+Without the chart, TLS is off unless you pass `-tls`. Then use an `https://` URL with `-agent-insecure` for the self-signed certificate, or `-agent-ca ca.pem` with your own (`-tls-cert` and `-tls-key` on the agent).
+
 ## Design principles
 
 1. **Never roll our own crypto.** shorguard observes and reports. Remediation uses the platform's own libraries.
 2. **Payload-blind.** Only the cleartext handshake is parsed. No application data is captured or stored.
-3. **Zero-touch install.** No sidecars, no app changes, no private keys, read-only RBAC.
+3. **Zero-touch install.** No sidecars, no app changes, no access to your private keys, read-only RBAC.
 4. **Zero third-party dependencies in the agent.** It runs privileged on every node, so its supply chain is the Go standard library and nothing else.
 5. **Speak compliance.** Output maps to NSA's Inventory, Assess, Triage steps.
 6. **Standards out.** Prometheus and CycloneDX CBOM today; OpenTelemetry and SARIF next.
@@ -267,6 +289,7 @@ sudo ./bin/shorguard-agent -no-k8s -listen 127.0.0.1:9477
 | `internal/capture` | AF_PACKET source, TCP reassembly, protocol detection |
 | `internal/k8s` | Minimal read-only API client and IP-to-workload resolver |
 | `internal/store` | Dedupe, aggregation, HTTP API, Prometheus metrics |
+| `internal/apitls` | TLS settings and certificate for the agent's own API |
 | `internal/certs` | Certificate parser and signature algorithm classification (fuzzed) |
 | `internal/cbom` | CycloneDX 1.6 CBOM model and algorithm properties |
 | `cmd/shorguard-agent` | The DaemonSet binary |
@@ -301,7 +324,7 @@ AI infrastructure is where harvest-now-decrypt-later hurts most: training data, 
 
 Coming in later v0.2.x releases:
 
-- [ ] Serve the agent API over TLS with hybrid PQ key exchange (eat our own dog food)
+- [x] Serve the agent API over TLS with hybrid PQ key exchange (eat our own dog food)
 - [ ] OpenTelemetry export, starter Grafana dashboard
 - [ ] Watch-based resolver (replace polling), IPv6 extension headers
 
