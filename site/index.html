@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>shorguard: see which Kubernetes traffic is actually quantum-safe</title>
-<meta name="description" content="shorguard passively watches real TLS handshakes between pods and tells you which connections negotiated post-quantum key exchange, which are still classical, and which are plaintext.">
+<meta name="description" content="shorguard passively watches real TLS handshakes between pods and tells you which connections negotiated post-quantum key exchange, which are still classical, and which are plaintext. It also scans certificates and exports a CycloneDX CBOM.">
 <meta name="theme-color" content="#0A0A0A">
 <link rel="icon" href="crest.svg" type="image/svg+xml">
 <meta property="og:type" content="website">
@@ -97,6 +97,9 @@
   .two { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
   .two h3 { font: 600 13px/1 var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--ash); margin: 0 0 12px; }
 
+  .two > div { min-width: 0; }
+  .note { margin: 14px 0 0; color: var(--ash); font-size: 15.5px; }
+
   .quote { border-left: 4px solid var(--yellow); padding: 6px 0 6px 22px; }
   .quote ol { margin: 14px 0 0; padding-left: 22px; color: var(--ash); }
   .quote ol strong { color: var(--paper); }
@@ -108,6 +111,8 @@
     .tiers { grid-template-columns: repeat(2, 1fr); }
     .grid3, .two { grid-template-columns: 1fr; }
     .nav nav a.hide-sm { display: none; }
+    .findings td, .findings td:first-child { display: block; width: auto; }
+    .findings td:last-child { border-top: 0; padding-top: 0; }
   }
 </style>
 </head>
@@ -188,6 +193,30 @@
         <tr><td>deprecated_group</td><td>A pre-standard draft group such as <code>X25519Kyber768Draft00</code>.</td></tr>
         <tr><td>plaintext</td><td>No TLS at all, including Postgres without SSL. Hello, pgvector.</td></tr>
       </table>
+    </section>
+
+    <section id="inventory">
+      <div class="kicker">Inventory</div>
+      <h2>Certificates too, in one CBOM.</h2>
+      <p class="sub">Key exchange is half the job. Signatures are the other half, and NIST's dates cover both: signing with P-256 or Ed25519 is disallowed after 2027, RSA and P-384 after 2032.</p>
+      <div class="two">
+        <div>
+          <h3>Scan certificates</h3>
+<pre><span class="c"># cert-manager and trust bundles</span>
+<span class="p">$ </span>sgctl creds
+<span class="c"># also TLS Secrets</span>
+<span class="p">$ </span>sgctl creds -secrets</pre>
+          <p class="note">Shows which certificates use keys a quantum computer could forge, and which outlive NIST's dates. It uses your own kubectl access, and private keys never reach <code>sgctl</code>.</p>
+        </div>
+        <div>
+          <h3>Export a CBOM</h3>
+<pre><span class="c"># connections and certificates, CycloneDX 1.6</span>
+<span class="p">$ </span>sgctl cbom -name prod-eu &gt; cbom.json
+<span class="c"># certificates only, no agents needed</span>
+<span class="p">$ </span>sgctl cbom -only certificates &gt; cbom.json</pre>
+          <p class="note">A cryptography bill of materials for tools and auditors: workloads, algorithms, TLS versions and certificates, plus a record of what the scan skipped.</p>
+        </div>
+      </div>
     </section>
 
     <section id="try">
