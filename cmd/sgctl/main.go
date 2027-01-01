@@ -8,6 +8,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -36,6 +38,9 @@ Usage:
 
 Common flags:
   -agent-url URL[,URL]   read agents directly instead of via kubectl
+  -agent-ca FILE         PEM CA certificates to verify https -agent-url with
+  -agent-insecure        don't verify https -agent-url certificates, such as
+                         the agents' default self-signed ones
   -agent-namespace NS    namespace of the agent DaemonSet (default "shorguard")
   -context NAME          kubectl context
   -o table|json          output format (default table)
@@ -49,7 +54,8 @@ map flags:
                          connections; both are hidden by default
   -min-tier TIER         exit with status 2 if any shown connection is below
                          TIER (PLAINTEXT, CLASSICAL, PQ, CNSA2); hidden rows
-                         are not gated unless -all is set; useful in CI
+                         are not gated unless -all is set; also fails (status
+                         1) if an agent could not be read; useful in CI
 
 handshakes flags:
   -limit N               handshakes per agent (default 50)
@@ -110,30 +116,54 @@ type exitError int
 func (e exitError) Error() string { return fmt.Sprintf("exit %d", int(e)) }
 
 type source struct {
-	agentURLs  string
-	namespace  string
-	kubeCtx    string
-	port       int
-	output     string
-	httpClient *http.Client
-	unreached  int // agents the last fetch could not read
+	agentURLs string
+	agentCA   string
+	insecure  bool
+	namespace string
+	kubeCtx   string
+	port      int
+	output    string
+	unreached int // agents the last fetch could not read
 }
 
 func (s *source) register(fs *flag.FlagSet) {
 	fs.StringVar(&s.agentURLs, "agent-url", "", "comma-separated agent base URLs (skips kubectl)")
+	fs.StringVar(&s.agentCA, "agent-ca", "", "PEM CA certificates to verify https -agent-url with")
+	fs.BoolVar(&s.insecure, "agent-insecure", false, "don't verify https -agent-url certificates")
 	fs.StringVar(&s.namespace, "agent-namespace", "shorguard", "agent namespace")
 	fs.StringVar(&s.kubeCtx, "context", "", "kubectl context")
-	fs.IntVar(&s.port, "agent-port", 9477, "agent HTTP port")
+	fs.IntVar(&s.port, "agent-port", 9477, "agent API port")
 	fs.StringVar(&s.output, "o", "table", "output format: table or json")
-	s.httpClient = &http.Client{Timeout: 15 * time.Second}
+}
+
+// client returns the HTTP client for -agent-url.
+func (s *source) client() (*http.Client, error) {
+	cfg := &tls.Config{InsecureSkipVerify: s.insecure}
+	if s.agentCA != "" {
+		pem, err := os.ReadFile(s.agentCA)
+		if err != nil {
+			return nil, err
+		}
+		cfg.RootCAs = x509.NewCertPool()
+		if !cfg.RootCAs.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("no certificates in %s", s.agentCA)
+		}
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.TLSClientConfig = cfg
+	return &http.Client{Timeout: 15 * time.Second, Transport: tr}, nil
 }
 
 // fetch GETs path from every agent and calls fn with each body.
 func (s *source) fetch(path string, fn func(agent string, body []byte) error) error {
 	if s.agentURLs != "" {
+		client, err := s.client()
+		if err != nil {
+			return err
+		}
 		for _, u := range strings.Split(s.agentURLs, ",") {
 			u = strings.TrimRight(strings.TrimSpace(u), "/")
-			resp, err := s.httpClient.Get(u + path)
+			resp, err := client.Get(u + path)
 			if err != nil {
 				return err
 			}
@@ -160,46 +190,91 @@ func (s *source) fetch(path string, fn func(agent string, body []byte) error) er
 		return fmt.Errorf("no running shorguard agents found in namespace %q (is the chart installed?)", s.namespace)
 	}
 	var failed []string
+	var firstErr error
 	for _, p := range pods {
-		raw := fmt.Sprintf("/api/v1/namespaces/%s/pods/%s:%d/proxy%s", s.namespace, p, s.port, path)
-		body, err := s.kubectl("get", "--raw", raw)
+		body, err := s.kubectl("get", "--raw", p.proxyPath(s.namespace, s.port, path))
 		if err != nil {
-			failed = append(failed, p)
+			failed = append(failed, p.name)
+			if firstErr == nil {
+				firstErr = err
+			}
 			continue
 		}
-		if err := fn(p, body); err != nil {
+		if err := fn(p.name, body); err != nil {
 			return err
 		}
 	}
 	s.unreached = len(failed)
+	if len(failed) == len(pods) {
+		return fmt.Errorf("could not read any of %d agent(s): %w", len(pods), firstErr)
+	}
 	if len(failed) > 0 {
 		fmt.Fprintf(os.Stderr, "warning: could not reach %d agent(s): %s\n", len(failed), strings.Join(failed, ", "))
 	}
 	return nil
 }
 
-func (s *source) agentPods() ([]string, error) {
+type agentPod struct {
+	name  string
+	https bool
+}
+
+// proxyPath is the API server path that proxies to path on the pod. The API
+// server connects to the pod itself, over TLS if the path says https. It
+// doesn't verify the pod's certificate.
+func (p agentPod) proxyPath(namespace string, port int, path string) string {
+	scheme := ""
+	if p.https {
+		scheme = "https:"
+	}
+	return fmt.Sprintf("/api/v1/namespaces/%s/pods/%s%s:%d/proxy%s", namespace, scheme, p.name, port, path)
+}
+
+func (s *source) agentPods() ([]agentPod, error) {
 	out, err := s.kubectl("get", "pods", "-n", s.namespace,
 		"-l", "app.kubernetes.io/name=shorguard,app.kubernetes.io/component=agent",
 		"--field-selector", "status.phase=Running", "-o", "json")
 	if err != nil {
 		return nil, err
 	}
+	return parseAgentPods(out, s.port)
+}
+
+// parseAgentPods reads a pod list. The chart names the API port "https" when
+// the agent serves TLS and "http" when it doesn't, as do agents from before
+// v0.2.1, so a cluster halfway through an upgrade works too.
+func parseAgentPods(podList []byte, port int) ([]agentPod, error) {
 	var list struct {
 		Items []struct {
 			Metadata struct {
 				Name string `json:"name"`
 			} `json:"metadata"`
+			Spec struct {
+				Containers []struct {
+					Ports []struct {
+						Name          string `json:"name"`
+						ContainerPort int    `json:"containerPort"`
+					} `json:"ports"`
+				} `json:"containers"`
+			} `json:"spec"`
 		} `json:"items"`
 	}
-	if err := json.Unmarshal(out, &list); err != nil {
+	if err := json.Unmarshal(podList, &list); err != nil {
 		return nil, err
 	}
-	var names []string
+	var pods []agentPod
 	for _, it := range list.Items {
-		names = append(names, it.Metadata.Name)
+		p := agentPod{name: it.Metadata.Name}
+		for _, c := range it.Spec.Containers {
+			for _, cp := range c.Ports {
+				if cp.ContainerPort == port && cp.Name == "https" {
+					p.https = true
+				}
+			}
+		}
+		pods = append(pods, p)
 	}
-	return names, nil
+	return pods, nil
 }
 
 func (s *source) kubectl(args ...string) ([]byte, error) {
@@ -311,6 +386,10 @@ func cmdMap(args []string) error {
 		if n := belowTier(edges, minTier); n > 0 {
 			fmt.Fprintf(os.Stderr, "\n%d connection(s) below %s\n", n, minTier)
 			return exitError(2)
+		}
+		// A gate must not pass on connections it could not see.
+		if src.unreached > 0 {
+			return fmt.Errorf("-min-tier %s: %d agent(s) could not be read", minTier, src.unreached)
 		}
 	}
 	return nil

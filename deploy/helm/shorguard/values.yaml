@@ -5,9 +5,17 @@ image:
   pullPolicy: IfNotPresent
 
 agent:
-  # Port for the agent HTTP API (/v1/connections, /v1/handshakes, /metrics).
+  # Port for the agent API (/v1/connections, /v1/handshakes, /metrics).
   # The agent uses the host network, so this port is opened on every node.
   port: 9477
+  tls:
+    # Serve the API over TLS 1.3 with hybrid post-quantum key exchange
+    # (X25519MLKEM768). Needs sgctl v0.2.1 or newer.
+    enabled: true
+    # kubernetes.io/tls Secret in the release namespace to serve, for example
+    # one issued by cert-manager. Renewals are picked up without a restart.
+    # Empty: each agent generates a self-signed certificate in memory.
+    secretName: ""
   # How often to refresh pod/service/node lookups.
   refresh: 15s
   # Log every recorded handshake to stdout as JSON (handy for SIEM ingestion).

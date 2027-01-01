@@ -34,5 +34,8 @@ Out of scope:
 - The agent never captures, stores or exports application payloads. It reads
   only the cleartext TLS ClientHello/ServerHello and the first bytes needed to
   identify plaintext protocols.
-- The agent never holds or requests private keys and never decrypts traffic.
+- The agent never requests or reads your workloads' private keys and never
+  decrypts the traffic it observes. The only private key it holds is the one
+  for its own API: generated in memory, or from the Secret you name in
+  `agent.tls.secretName`.
 - The agent's Kubernetes permissions are read-only.

@@ -1,3 +1,6 @@
+{{- $scheme := include "shorguard.scheme" . }}
+{{- $tlsSecret := "" }}
+{{- if eq $scheme "https" }}{{ $tlsSecret = (.Values.agent.tls | default dict).secretName }}{{ end }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -17,6 +20,9 @@ spec:
         {{- include "shorguard.labels" . | nindent 8 }}
       annotations:
         prometheus.io/port: {{ .Values.agent.port | quote }}
+        {{- if not (hasKey (.Values.podAnnotations | default dict) "prometheus.io/scheme") }}
+        prometheus.io/scheme: {{ $scheme }}
+        {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -42,6 +48,13 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - --listen=:{{ .Values.agent.port }}
+            {{- if eq $scheme "https" }}
+            - --tls
+            {{- end }}
+            {{- if $tlsSecret }}
+            - --tls-cert=/etc/shorguard/tls/tls.crt
+            - --tls-key=/etc/shorguard/tls/tls.key
+            {{- end }}
             - --refresh={{ .Values.agent.refresh }}
             {{- if .Values.agent.logHandshakes }}
             - --log-handshakes
@@ -52,13 +65,15 @@ spec:
                 fieldRef:
                   fieldPath: spec.nodeName
           ports:
-            - name: http
+            # sgctl reads this name to choose between http and https.
+            - name: {{ $scheme }}
               containerPort: {{ .Values.agent.port }}
               protocol: TCP
           readinessProbe:
             httpGet:
               path: /healthz
-              port: http
+              port: {{ $scheme }}
+              scheme: {{ upper $scheme }}
             periodSeconds: 10
           securityContext:
             # Only CAP_NET_RAW (for the AF_PACKET socket). Root is needed to
@@ -74,3 +89,14 @@ spec:
               type: RuntimeDefault
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
+          {{- if $tlsSecret }}
+          volumeMounts:
+            - name: tls
+              mountPath: /etc/shorguard/tls
+              readOnly: true
+      volumes:
+        - name: tls
+          secret:
+            secretName: {{ $tlsSecret }}
+            defaultMode: 0400
+          {{- end }}

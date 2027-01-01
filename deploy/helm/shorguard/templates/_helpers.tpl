@@ -8,6 +8,13 @@ app.kubernetes.io/component: agent
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
+{{/* "https" or "http". "helm upgrade --reuse-values" from a chart without
+agent.tls leaves it unset, which means the default: on. */}}
+{{- define "shorguard.scheme" -}}
+{{- $tls := .Values.agent.tls | default dict -}}
+{{- if hasKey $tls "enabled" | ternary $tls.enabled true }}https{{ else }}http{{ end -}}
+{{- end -}}
+
 {{- define "shorguard.labels" -}}
 {{ include "shorguard.selectorLabels" . }}
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
