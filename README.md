@@ -12,7 +12,7 @@ It never implements cryptography, never decrypts traffic, and never touches priv
 
 <p align="center"><sub>Recorded in CI against the <a href="#try-it-in-5-minutes-kind">kind demo</a> from <a href="demo/demo.tape"><code>demo/demo.tape</code></a>. Site: <a href="https://shorguard.github.io/shorguard/">shorguard.github.io/shorguard</a></sub></p>
 
-> **Status: v0.1 pre-alpha.** The node agent, `sgctl map`, the `sgctl creds` certificate scan and the `sgctl cbom` export work. Policy CRDs and enforcement are on the [roadmap](#roadmap). Contributors welcome.
+> **Status: v0.2 pre-alpha.** The node agent, `sgctl map`, the `sgctl creds` certificate scan and the `sgctl cbom` export work. Policy CRDs and enforcement are on the [roadmap](#roadmap). Contributors welcome.
 
 ---
 
@@ -298,9 +298,12 @@ AI infrastructure is where harvest-now-decrypt-later hurts most: training data, 
 
 - [x] Credential scanner, `sgctl creds` (TLS Secrets, cert-manager, SPIFFE IDs and trust bundles): signature algorithms, ML-DSA readiness
 - [x] CycloneDX 1.6 CBOM export, `sgctl cbom`
+
+Coming in later v0.2.x releases:
+
+- [ ] Serve the agent API over TLS with hybrid PQ key exchange (eat our own dog food)
 - [ ] OpenTelemetry export, starter Grafana dashboard
 - [ ] Watch-based resolver (replace polling), IPv6 extension headers
-- [ ] Serve the agent API over TLS with hybrid PQ key exchange (eat our own dog food)
 
 ### v0.3: "The Policy"
 
@@ -332,7 +335,7 @@ spec:
   action: alert   # alert | deny (admission) | report
 ```
 
-## Known limitations (v0.1)
+## Known limitations (v0.2)
 
 - Only connections opened **after** the agent starts are observed.
 - TLS on non-TCP transports (QUIC) and TLS inside STARTTLS-style protocols other than Postgres are reported as `UNKNOWN`.
