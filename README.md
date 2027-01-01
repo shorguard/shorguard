@@ -321,10 +321,10 @@ AI infrastructure is where harvest-now-decrypt-later hurts most: training data, 
 
 - [x] Credential scanner, `sgctl creds` (TLS Secrets, cert-manager, SPIFFE IDs and trust bundles): signature algorithms, ML-DSA readiness
 - [x] CycloneDX 1.6 CBOM export, `sgctl cbom`
+- [x] Serve the agent API over TLS with hybrid PQ key exchange (eat our own dog food)
 
 Coming in later v0.2.x releases:
 
-- [x] Serve the agent API over TLS with hybrid PQ key exchange (eat our own dog food)
 - [ ] OpenTelemetry export, starter Grafana dashboard
 - [ ] Watch-based resolver (replace polling), IPv6 extension headers
 
